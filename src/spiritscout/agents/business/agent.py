@@ -17,7 +17,6 @@ from spiritscout.core.models import (
     AgentType,
     Asset,
     BlackboardLayer,
-    RunMode,
     Task,
     TaskStatus,
 )
@@ -140,10 +139,6 @@ class BusinessContextAgent(SubAgent):
 
         schemas.append(JS_READ_SCHEMA)
         schemas.append(CVE_SCHEMA)
-        if getattr(getattr(self.ctx, "policy", None), "mode", None) == RunMode.SRC:
-            from spiritscout.tools.history import SCHEMA as HISTORY_SCHEMA
-
-            schemas.append(HISTORY_SCHEMA)
         from spiritscout.tools.cyberchef import SCHEMAS as CYBERCHEF_SCHEMAS
 
         schemas.extend(CYBERCHEF_SCHEMAS)
@@ -177,9 +172,9 @@ class BusinessContextAgent(SubAgent):
                     "why":{"type":"string","description":"面向普通用户的一句话说明"}},
                     "required":["target"]}}},
                 "required":["question"]}}})
-        schemas.append({"type":"function","function":{"name":"asset_memory_lookup",
-            "description":"读取同一主机的历史资产，旧结果须按本次任务复核，不携带授权",
-            "parameters":{"type":"object","properties":{"host":{"type":"string"},"query":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["host"]}}})
+        from spiritscout.tools.history import SCHEMA as HISTORY_SCHEMA
+
+        schemas.append(HISTORY_SCHEMA)
         if search_allowed(self.ctx):
             schemas.append(SEARCH_SCHEMA)
         if deferred:
@@ -476,6 +471,10 @@ class BusinessContextAgent(SubAgent):
                 if key not in args or value is None or isinstance(value, str) and not value.strip():
                     missing.append(str(key))
             return missing
+        if name == 'asset_memory_lookup':
+            # 旧检查点仍可能带旧工具名；保持旧必填校验，实际读取共用历史来源契约。
+            host = args.get('host')
+            return ['host'] if host is None or isinstance(host, str) and not host.strip() else []
         return []
 
     async def _tool_ask_user(self, task: Task,

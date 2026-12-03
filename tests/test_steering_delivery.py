@@ -109,6 +109,75 @@ class SteeringRoutingTests(unittest.TestCase):
 
 
 class SteeringExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_instruction_wait_is_task_scoped_and_does_not_lose_early_delivery(self):
+        ring = RingLedger()
+        old = ring.steer('ctf_web', '既有指导', task_id='t1')
+        wait = asyncio.create_task(ring.wait_for_steering('ctf_web', task_id='t1', seen_ids={old}))
+        await asyncio.sleep(0)
+        ring.steer('ctf_web', '另一题', task_id='t2')
+        await asyncio.sleep(0)
+        self.assertFalse(wait.done())
+        ring.steer('ctf_web', '本题新指导', task_id='t1')
+        await asyncio.wait_for(wait, 1)
+        await asyncio.wait_for(ring.wait_for_steering('ctf_web', task_id='t1', seen_ids={old}), 1)
+        self.assertEqual(ring._instruction_waiters, {})
+
+    async def test_instruction_during_model_generation_prevents_stale_tool_execution(self):
+        agent, state, task, route, plan = self._solver()
+        async def respond(*args, **kwargs):
+            agent.ctx.ring.steer('ctf_web', '用户已更换目标，先停止旧作业', task_id=task.task_id)
+            return self._reply([{'id': 'stale', 'name': 'shell', 'arguments': {
+                'command': 'echo old-target', 'action': 'analysis'}}])
+        agent.ctx.gateway.chat.side_effect = respond
+        agent._tool_sandbox = AsyncMock()
+        await agent._solve_turn(task, route, plan)
+        agent._tool_sandbox.assert_not_awaited()
+        result = next(m for m in state['messages'] if m.get('tool_call_id') == 'stale')
+        self.assertIn('未执行', result['content'])
+        self.assertNotIn('_normal_observation', result, '未执行提案不能成为目标观察')
+
+    async def test_ctf_plan_revision_blocks_old_tool_and_old_toolless_conclusion(self):
+        for native, paused in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(native=native, paused=paused):
+                agent, state, task, route, plan = self._solver()
+                entered, released = asyncio.Event(), asyncio.Event()
+                gates = 0
+                def revise():
+                    task.payload['plan_revision'] = 1
+                    task.payload['investigation_contract'] = {'success_criteria': '复核新样本条件'}
+                async def wait():
+                    nonlocal gates
+                    gates += 1
+                    if gates == 2:
+                        entered.set()
+                        await released.wait()
+                if paused:
+                    agent.ctx.pause_gate = SimpleNamespace(wait=wait)
+                async def respond(*args, **kwargs):
+                    if not paused:
+                        revise()
+                    response = self._reply([{'id': 'old-plan', 'name': 'shell', 'arguments': {'code': 'old'}}] if native else [])
+                    response.content = '旧判据下的完成结论'
+                    return response
+                agent.ctx.gateway.chat.side_effect = respond
+                agent._tool_sandbox = AsyncMock()
+                if paused:
+                    pending = asyncio.create_task(agent._solve_turn(task, route, plan))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    revise()
+                    released.set()
+                    outcome = await asyncio.wait_for(pending, 1)
+                else:
+                    outcome = await agent._solve_turn(task, route, plan)
+                agent._tool_sandbox.assert_not_awaited()
+                self.assertFalse(state.get('concluded', False))
+                self.assertEqual(outcome.progress_delta, 0.0)
+                if native:
+                    result = next(m for m in state['messages'] if m.get('tool_call_id') == 'old-plan')
+                    self.assertIn('未执行', result['content'])
+                else:
+                    self.assertIn('复核新样本条件', str(state['messages']))
+
     async def test_all_modes_keep_complete_public_exploration_contract_under_context_pressure(self):
         from spiritscout.gateway.progress import EXPLORATION_PROGRESS_GUIDANCE
         from spiritscout.tools.invocation import ExecutionScope, current_execution_scope
@@ -264,3 +333,83 @@ class SteeringExecutionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
+
+    async def test_generic_json_executor_reads_own_hints_and_rejects_proposal_after_plan_revision(self):
+        agent, _, task, _, _ = self._solver()
+        agent.enable_llm_planning = True
+        agent._system_prompt = Mock(return_value='系统约束')
+        agent._world_state = Mock(return_value={})
+        agent.ctx.blackboard = None
+        agent.ctx.mode = RunMode.COMPETITION
+        agent.ctx.tools = SimpleNamespace(call=AsyncMock())
+        agent.ctx.ring.advise(task.task_id, '核对新样本条件')
+        agent.ctx.ring.advise('other-task', '不应串入的提示')
+        captured = []
+        async def respond(messages, **kwargs):
+            captured.append(messages)
+            if len(captured) == 1:
+                task.payload['plan_revision'] = 1
+                task.payload['investigation_contract'] = {'success_criteria': '独立样本复现'}
+                return SimpleNamespace(content=json.dumps({'local_tool': {'name': 'task_wait', 'arguments': {}}}))
+            return SimpleNamespace(content='{"status":"completed"}')
+        agent.ctx.gateway.chat = AsyncMock(side_effect=respond)
+        result = await agent._llm_chat_json('verify', {}, task=task, _allow_ask=False)
+        self.assertEqual(result['status'], 'completed')
+        agent.ctx.tools.call.assert_not_awaited()
+        self.assertEqual(len(captured), 2)
+        self.assertIn('核对新样本条件', str(captured[0]))
+        self.assertNotIn('不应串入的提示', str(captured))
+        self.assertIn('独立样本复现', str(captured[1]))
+
+    async def test_generic_json_executor_discards_tool_proposal_after_new_instruction(self):
+        agent, _, task, _, _ = self._solver()
+        agent.enable_llm_planning = True
+        agent._system_prompt = Mock(return_value='系统约束')
+        agent._world_state = Mock(return_value={})
+        agent.ctx.blackboard = None
+        agent.ctx.mode = RunMode.COMPETITION
+        agent.ctx.tools = SimpleNamespace(call=AsyncMock())
+        count = 0
+        async def respond(*args, **kwargs):
+            nonlocal count
+            count += 1
+            if count == 1:
+                agent.ctx.ring.steer('ctf_web', '停止旧实验，按新要求处理', task_id=task.task_id)
+                return SimpleNamespace(content=json.dumps({'local_tool': {'name': 'task_wait', 'arguments': {}}}))
+            return SimpleNamespace(content='{"status":"completed"}')
+        agent.ctx.gateway.chat = AsyncMock(side_effect=respond)
+        result = await agent._llm_chat_json('verify', {}, task=task, _allow_ask=False)
+        self.assertEqual(result['status'], 'completed')
+        agent.ctx.tools.call.assert_not_awaited()
+        self.assertEqual(count, 2)
+
+    async def test_generic_json_wait_wakes_for_own_instruction_and_cleans_waiter(self):
+        agent, _, task, _, _ = self._solver()
+        agent.enable_llm_planning = True
+        agent._system_prompt = Mock(return_value='系统约束')
+        agent._world_state = Mock(return_value={})
+        agent.ctx.blackboard = None
+        agent.ctx.mode = RunMode.COMPETITION
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+        async def wait(*args, **kwargs):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        agent.ctx.tools = SimpleNamespace(call=AsyncMock(side_effect=wait))
+        agent.ctx.gateway.chat = AsyncMock(side_effect=[
+            SimpleNamespace(content='{"local_tool":{"name":"task_wait","arguments":{}}}'),
+            SimpleNamespace(content='{"status":"completed"}')])
+        pending = asyncio.create_task(agent._llm_chat_json('verify', {}, task=task, _allow_ask=False))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            agent.ctx.ring.steer('ctf_web', '停止本任务等待并读取新要求', task_id=task.task_id)
+            result = await asyncio.wait_for(pending, 1)
+            self.assertEqual(result['status'], 'completed')
+            self.assertTrue(cancelled.is_set())
+            self.assertFalse(agent.ctx.ring._instruction_waiters)
+            self.assertIn('停止本任务等待', str(agent.ctx.gateway.chat.call_args.args[0]))
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)

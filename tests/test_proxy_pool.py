@@ -398,3 +398,85 @@ class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
                 release_slow.set()
                 await benchmarks.task
                 self.assertEqual(benchmarks.view()['job']['status'], 'completed')
+
+    async def test_reference_probe_checks_each_node_and_pages_without_retesting(self):
+        from spiritscout.traffic.reference import ReferenceProxies
+
+        requested, entered, cleaned = [], set(), set()
+        all_entered = asyncio.Event()
+        async def serve(reader, writer):
+            try:
+                request = await reader.readuntil(b'\r\n\r\n')
+                requested.append(request.split(b' ', 2)[1].decode())
+                status = 403 if b'Proxy-Authorization:' in request else 200
+                writer.write(f'HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'.encode())
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        async with await asyncio.start_server(serve, '127.0.0.1', 0) as server:
+            address = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            @asynccontextmanager
+            async def proxy(node):
+                entered.add(node['name'])
+                if len(entered) == 3:
+                    all_entered.set()
+                try:
+                    await asyncio.wait_for(all_entered.wait(), 2)
+                    if node['name'] == 'timeout':
+                        raise TimeoutError
+                    yield address.replace('http://', 'http://user:private-password@') if node['name'] == 'denied' else address
+                finally:
+                    cleaned.add(node['name'])
+            with tempfile.TemporaryDirectory() as root:
+                store = ResourceStore(root)
+                view = ProxyPool(store).import_content('proxies:\n' + '\n'.join(
+                    f'- {{name: {name}, type: http, server: proxy.example, port: 8080}}'
+                    for name in ('ok', 'denied', 'timeout')), 0)
+                runtime = ReferenceProxies()
+                with patch('spiritscout.traffic.reference.node_proxy', proxy), \
+                     patch.dict('os.environ', {'HTTP_PROXY': 'http://127.0.0.1:1', 'HTTPS_PROXY': 'http://127.0.0.1:1'}):
+                    result = await runtime.probe(url='http://reference.invalid/docs?version=1', resources=store, limit=1)
+                    self.assertTrue(result.ok, result.error)
+                    self.assertEqual((result.parsed['total'], result.parsed['available']), (3, 1))
+                    self.assertEqual(result.parsed['nodes'][0]['name'], 'ok')
+                    self.assertNotIn('private-password', result.stdout)
+                    page = await runtime.probe(probe_id=result.parsed['probe_id'], offset=1, resources=store)
+                    rows = {row['name']: row for row in page.parsed['nodes']}
+                    self.assertEqual(rows['denied']['status'], 'http_error')
+                    self.assertEqual(rows['denied']['http_status'], 403)
+                    self.assertEqual(rows['timeout']['status'], 'timeout')
+                    self.assertEqual(len(requested), 2, '分页不得重发探测请求')
+                    self.assertTrue(all(url == 'http://reference.invalid/docs?version=1' for url in requested))
+                    self.assertEqual(cleaned, entered)
+                    self.assertEqual(ProxyPool(store).view()['version'], view['version'])
+
+    async def test_reference_probe_cancellation_reclaims_nodes_and_handles_empty_pool(self):
+        from spiritscout.traffic.reference import ReferenceProxies
+
+        with tempfile.TemporaryDirectory() as root:
+            store = ResourceStore(root)
+            runtime = ReferenceProxies()
+            result = await runtime.probe(url='http://reference.invalid/', resources=store)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.parsed['total'], 0)
+            self.assertFalse((await runtime.probe(url='file:///etc/passwd', resources=store)).ok)
+            self.assertFalse((await runtime.probe(url='http://user:password@reference.invalid/', resources=store)).ok)
+            ProxyPool(store).import_content(CONFIG, 0)
+            entered, cleaned = asyncio.Event(), asyncio.Event()
+            @asynccontextmanager
+            async def proxy(_):
+                try:
+                    entered.set()
+                    await asyncio.Event().wait()
+                    yield 'http://fixture.invalid:80'
+                finally:
+                    cleaned.set()
+            with patch('spiritscout.traffic.reference.node_proxy', proxy):
+                task = asyncio.create_task(runtime.probe(url='http://reference.invalid/', resources=store))
+                await asyncio.wait_for(entered.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(cleaned.is_set())
+            self.assertFalse(runtime.probes)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import tempfile
 import unittest
@@ -392,6 +393,19 @@ class SolverContextTests(unittest.TestCase):
         sent[0]["content"] = "网关修改过的内容"
 
         self.assertEqual(self.messages[1]["content"], "题面与入口")
+
+    def test_legacy_injected_experience_is_removed_only_from_send_view(self) -> None:
+        content = '## 任务\n原题与授权\n\n## 实战经验（旧自动注入）\n误导性的不可恢复结论\n\n## 当前现场\n原始证据'
+        self.messages[1]['content'] = content
+        sent = _model_messages(self.messages, initialized=True)
+        self.assertNotIn('误导性的不可恢复结论', sent[1]['content'])
+        self.assertIn('原题与授权', sent[1]['content'])
+        self.assertIn('原始证据', sent[1]['content'])
+        self.assertEqual(self.messages[1]['content'], content)
+        self.assertEqual(sent[2:], self.messages[2:])
+        self.messages[1]['_experience_projection_v2'] = True
+        self.messages[1]['content'] = '## 实战经验\n已筛选且带适用边界的观察'
+        self.assertIn('带适用边界', _model_messages(self.messages, initialized=True)[1]['content'])
 
     def test_system_remains_protected_when_history_exceeds_budget(self) -> None:
         messages = [
@@ -854,6 +868,63 @@ class SpawnIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(seen[0])
 
 
+class AsyncSpawnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_child_is_independent_reports_once_and_parent_cancels_owned_work(self):
+        from spiritscout.blackboard import Blackboard
+        from spiritscout.core.models import BlackboardLayer, TaskStatus
+        from spiritscout.tools.invocation import current_execution_scope
+        from spiritscout.tools.journal import ExecutionJournal
+
+        with tempfile.TemporaryDirectory() as folder:
+            bb = Blackboard(Path(folder) / 'bb.db')
+            self.addCleanup(bb.close)
+            agent = object.__new__(CTFBaseAgent)
+            agent.agent_id, agent.agent_type = 'spawn-agent', AgentType.CTF_WEB
+            agent.ctx = SimpleNamespace(audit=Mock(), blackboard=bb,
+                journal=ExecutionJournal(bb, Path(folder), 'spawn-run'), builtin_ctx={})
+            task = Task(task_id='parent', task_type='ctf_solve', target='http://fixture',
+                        agent_type=AgentType.CTF_WEB, payload={'challenge': {'id': 'same-challenge'},
+                        'mission': '最终目标', 'investigation_contract': {'success_criteria': '父阶段目标'}})
+            bb.write(BlackboardLayer.TASK_STATE, task.task_id, {'task': task.model_dump(mode='json')})
+            states = {}
+            agent._inv_state = lambda child, route: states.setdefault(child.task_id, {'concluded': False})
+            started, release = asyncio.Event(), asyncio.Event()
+            scopes = []
+
+            async def inner(child, route, plan):
+                self.assertNotEqual(child.task_id, task.task_id)
+                self.assertEqual(child.payload['parent_task_id'], task.task_id)
+                self.assertEqual(child.payload['mission'], '最终目标')
+                self.assertNotIn('investigation_contract', child.payload)
+                self.assertEqual(agent._tool_ctx(child)['workspace_scope'], child.task_id)
+                scopes.append(current_execution_scope.get().task_id)
+                started.set()
+                await release.wait()
+                states[child.task_id].update(concluded=True, conclusion_text='子问题已核对，父目标仍由父任务判断')
+
+            agent._solve_turn_inner = inner
+            state = {'observations': []}
+            out = await agent._tool_spawn(task, SimpleNamespace(name='main'), state, {'brief': '独立子问题', 'wait': False})
+            child_id = json.loads(out.text)['child_task_id']
+            self.assertEqual(task.status, TaskStatus.PENDING)
+            await started.wait()
+            self.assertEqual(scopes, [child_id])
+            self.assertEqual(bb.read(BlackboardLayer.TASK_STATE, child_id)['task']['status'], 'running')
+            release.set()
+            await agent._spawn_runtimes[task.task_id].join(child_id)
+            self.assertEqual(bb.read(BlackboardLayer.TASK_STATE, child_id)['task']['status'], 'done')
+            self.assertEqual(task.status, TaskStatus.PENDING)
+            messages = bb.query(BlackboardLayer.TOPOLOGY, data_filter=('kind', 'team_message'))
+            self.assertEqual(len(messages), 1)
+            self.assertEqual(messages[0]['data']['from_task'], child_id)
+            # 第二个分支在等待实验结果时关闭，必须收口已登记状态。
+            release.clear()
+            out = await agent._tool_spawn(task, SimpleNamespace(name='main'), state, {'brief': '待取消分支', 'wait': False})
+            cancelled = json.loads(out.text)['child_task_id']
+            await agent._close_child_tasks(task)
+            self.assertEqual(bb.read(BlackboardLayer.TASK_STATE, cancelled)['task']['status'], 'cancelled')
+
+
 class CrossReplayDisclosureTests(unittest.IsolatedAsyncioTestCase):
     """旧跨分支快照不再自动回放，统一工具层负责精确复用。"""
 
@@ -944,6 +1015,146 @@ class CrossReplayDisclosureTests(unittest.IsolatedAsyncioTestCase):
 
 
 class EmptyReplyRepairTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ask_master_waits_for_hint_and_cleans_up_on_cancel_or_handoff(self):
+        from spiritscout.agents.ring import RingLedger
+        from spiritscout.ctf.tool_schemas import CTF_TOOL_SCHEMAS
+
+        for outcome in ('answer', 'cancel', 'handoff'):
+            with self.subTest(outcome=outcome):
+                agent = self._agent([])
+                agent.ctx.ring = ring = RingLedger()
+                agent.tool_schemas = [schema for schema in CTF_TOOL_SCHEMAS if schema['function']['name'] == 'ask_master']
+                task, route = self._task(), self._route()
+                pending = asyncio.create_task(agent._run_tool_call_inner(task, route, self.state, {
+                    'name': 'ask_master', 'arguments': {'question': '无法区分两个解释，应验证哪个前提？',
+                        'tried': '已比较两次响应，结果相同', 'evidence_refs': ['existing-execution']}}))
+                try:
+                    await asyncio.sleep(0)
+                    request = ring.guidance_requests_for(task.task_id)[0]
+                    agent.ctx.gateway.chat.assert_not_awaited()
+                    if outcome == 'answer':
+                        ring.finish_guidance(request['id'], hint='先核对响应来自服务器还是本地缓存。')
+                        reply = await asyncio.wait_for(pending, 1)
+                        self.assertTrue(reply.ok)
+                        self.assertIn('本地缓存', reply.text)
+                    elif outcome == 'handoff':
+                        ring.request_stage_handoff(task.task_id, {'status': 'partial', 'reason': '另行接力'})
+                        reply = await asyncio.wait_for(pending, 1)
+                        self.assertFalse(reply.ok)
+                        self.assertIn('交接', reply.text)
+                    else:
+                        pending.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await pending
+                    self.assertEqual(ring.guidance_requests_for(task.task_id), [])
+                    self.assertEqual(ring._guidance_waiters, {})
+                finally:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+
+    async def test_reference_hint_is_delivered_once_without_superseding_user_instruction(self):
+        from spiritscout.agents.ring import RingLedger
+        from spiritscout.ctf.contracts import _ToolOutcome
+
+        replies = [SimpleNamespace(content='继续独立验证', tool_calls=[{'id': str(i), 'name': 'fixture', 'arguments': {}}])
+                   for i in (1, 2)]
+        agent = self._agent(replies)
+        agent.ctx.ring = ring = RingLedger()
+        task, route = self._task(), self._route()
+        instruction = ring.steer('ctf_web', '用户要求保留原始证据', task_id=task.task_id)
+        ring.advise(task.task_id, '先核对未验证的前提。')
+        agent._run_tool_call = AsyncMock(return_value=_ToolOutcome(ok=True, text='真实观察'))
+        plan = RoutePlan('solve', '', [{'action': 'investigate'}])
+        for _ in range(2):
+            await agent._solve_turn(task, route, plan)
+        self.assertEqual(sum('先核对未验证的前提' in str(m.get('content'))
+                             for m in self.state['messages']), 1)
+        self.assertEqual(ring.pending_steering('ctf_web', task_id=task.task_id)['id'], instruction)
+        self.assertEqual(agent._run_tool_call.await_count, 2, '参考提示不取消学生自行选择的实验')
+
+    async def test_stage_contract_is_appended_once_and_local_stage_can_handoff_without_answer(self):
+        agent = self._agent([self._reply('基线已交付：响应已保存；剩余未知为浏览器执行行为。')])
+        agent.flag_manager = SimpleNamespace(local_only=True, multiple_answers=False, completed_ids=lambda: set())
+        task = self._task()
+        task.payload['investigation_contract'] = {'expected_information': '表单与响应',
+            'decision_impact': '区分后续假设', 'remaining_unknowns': ['浏览器执行行为'],
+            'next_minimal_experiment': '观察正常流程'}
+        prefix = copy.deepcopy(self.state['messages'])
+        agent._ensure_stage_contract(task, self.state)
+        agent._ensure_stage_contract(task, self.state)
+        self.assertEqual(self.state['messages'][:len(prefix)], prefix)
+        self.assertEqual(len(self.state['messages']), len(prefix) + 1)
+        self.assertIn(json.dumps(task.payload['investigation_contract'], ensure_ascii=False, sort_keys=True),
+                      self.state['messages'][-1]['content'])
+        result = await agent._solve_turn(task, self._route(), RoutePlan('solve', '', [{'action': 'investigate'}]))
+        self.assertTrue(result.final_note)
+        self.assertTrue(self.state['concluded'])
+        self.assertEqual(self.state['stage_handoff']['status'], 'partial', '文字交付尚未经主控评估，不伪造阶段完成')
+        self.assertEqual(self.state['stage_handoff']['remaining_unknowns'], ['浏览器执行行为'])
+        self.assertEqual(agent.flag_manager.completed_ids(), set())
+
+    async def test_master_handoff_waits_for_inflight_tool_and_suppresses_late_proposal(self):
+        from spiritscout.agents.ring import RingLedger
+        from spiritscout.ctf.contracts import _ToolOutcome
+
+        agent = self._agent([])
+        agent.ctx.ring = RingLedger()
+        task, route = self._task(), self._route()
+        begun, release = asyncio.Event(), asyncio.Event()
+        async def execute(*args):
+            begun.set()
+            await release.wait()
+            return _ToolOutcome(ok=True, text='实际操作结束', value=.25)
+        agent._run_tool_call = AsyncMock(side_effect=execute)
+        turn = SolverTurn(agent, task, route, RoutePlan('solve', '', [{'action': 'investigate'}]))
+        turn.state = self.state
+        self.state['turn'] = 1
+        call = {'id': 'running', 'name': 'fixture', 'arguments': {}}
+        self.state['messages'].append({'role': 'assistant', 'content': '运行验证', 'tool_calls': [
+            {'id': 'running', 'type': 'function', 'function': {'name': 'fixture', 'arguments': '{}'}}]})
+        pending = asyncio.create_task(turn._execute_calls([call], False))
+        try:
+            await asyncio.wait_for(begun.wait(), 1)
+            agent.ctx.ring.request_stage_handoff(task.task_id, {'status': 'completed', 'reason': '基线已足够',
+                'evidence_refs': ['actual-inv'], 'resolved_unknowns': ['入口'], 'remaining_unknowns': ['执行行为']})
+            await asyncio.sleep(0)
+            self.assertFalse(pending.done(), '不能取消已经发出的实际操作')
+            release.set()
+            self.assertTrue((await asyncio.wait_for(pending, 1)).final_note)
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+        self.assertTrue(self.state['concluded'])
+        self.assertTrue(any(m.get('role') == 'tool' and m.get('content') == '实际操作结束'
+                            for m in self.state['messages']))
+        # 若交接是在模型生成工具提案时到达，提案必须补未执行回执后交接。
+        agent._run_tool_call.reset_mock()
+        self.state['messages'].append({'role': 'assistant', 'content': '旧提案', 'tool_calls': [
+            {'id': 'late', 'type': 'function', 'function': {'name': 'fixture', 'arguments': '{}'}}]})
+        self.assertTrue((await turn._execute_calls([{'id': 'late', 'name': 'fixture'}], False)).final_note)
+        agent._run_tool_call.assert_not_awaited()
+        from spiritscout.ctf.conversation import _complete_tool_history
+        self.assertTrue(_complete_tool_history(self.state['messages']))
+
+    async def test_successful_tools_do_not_become_goal_progress_or_information_gain(self):
+        from spiritscout.core.models import RouteState
+        from spiritscout.ctf.contracts import _ToolOutcome
+
+        agent = self._agent([])
+        agent.health_mgr = SimpleNamespace(evaluate=Mock())
+        agent._run_tool_call = AsyncMock(return_value=_ToolOutcome(ok=True, text='HTTP 200', value=.25))
+        turn = SolverTurn(agent, self._task(), self._route(), RoutePlan('solve', '', [{'action': 'investigate'}]))
+        turn.state = self.state
+        self.state['turn'] = 1
+        result = await turn._execute_calls([{'id': 'read', 'name': 'fixture'}], False)
+        self.assertTrue(result.ok)
+        route = RouteState(route_id='metric', task_id='task-1', name='solve')
+        for _ in range(40):
+            agent._update_route(route, result, 1)
+        self.assertEqual(route.steps_succeeded, 40)
+        self.assertEqual(route.progress, 0)
+        self.assertEqual(route.value_score, 0)
+
     """思考型模型空正文回合不是结论：注入提示再给一次机会，连续两次才收尾。"""
 
     async def test_cancelled_turn_restores_scope_without_fabricating_results(self) -> None:

@@ -8,12 +8,10 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from spiritscout.agents.sub.base import RoutePlan, StepResult
-from spiritscout.blackboard.exchange import NAMES
 from spiritscout.core.models import RunMode, Task
 from spiritscout.ctf.conversation import _model_messages
 from spiritscout.gateway.context import append_instruction_events, estimate_input_tokens
 from spiritscout.gateway.progress import PublicProgressEmitter as _DeltaEmitter
-from spiritscout.resources.runtime import SKILL_NAMES
 
 if TYPE_CHECKING:
     from spiritscout.ctf.agents import CTFBaseAgent
@@ -25,7 +23,7 @@ _TOOL_RESULT_CAP = 6000
 
 _SOLVER_TIMEOUT = 420
 
-_TURN_PROGRESS = 0.04
+_TURN_PROGRESS = 0.0  # 开放调查不能用执行次数推导解题完成百分比。
 
 
 class SolverTurn:
@@ -77,6 +75,10 @@ class SolverTurn:
         # 当禁提交清单。
         win_notice = agent._peer_win_notice(task, route, state)
 
+        handoff = agent._finish_stage_handoff(task, route, state)
+        if handoff is not None:
+            return handoff
+
         prepared = await self._prepare(win_notice)
         if prepared is not None:
             return prepared
@@ -91,7 +93,9 @@ class SolverTurn:
         boot_value, boot_note = 0.0, ""
         if not state["messages"]:
             try:
-                boot_value, boot_note = await agent._inv_bootstrap(task, route, state)
+                if getattr(agent.ctx, 'mode', None) not in (RunMode.CTF, RunMode.COMPETITION):
+                    boot_value, boot_note = await agent._inv_bootstrap(task, route, state)
+                # 共用执行者依据题面自主选择入口感知；不预设计划或探测流程。
             except Exception as exc:  # noqa: BLE001 —— 首轮感知失败不终结调查：
                 # 把障碍原样交给模型（见过现场才知道怎么绕：换入口/换工具/先读题面）
                 state["seed"].append(
@@ -128,6 +132,16 @@ class SolverTurn:
                 # 同伴动态作为新消息注入：并行 Agent 的现场即时互通
                 state["messages"].append({"role": "user", "content": update})
 
+        agent._ensure_stage_contract(task, state)
+        ring = getattr(agent.ctx, 'ring', None)
+        seen_hints = state.setdefault('mentor_hints_seen', [])
+        for hint in ring.hints_for(task.task_id) if ring is not None else []:
+            if hint['id'] not in seen_hints:
+                state['messages'].append({'role': 'user', '_light_kind': 'steering', 'content':
+                    '灵枢参考提示（不是固定操作清单，不替代用户要求；先验证依据，自主选择下一步）：'
+                    + json.dumps(hint, ensure_ascii=False)})
+                seen_hints.append(hint['id'])
+
         environment = agent._task_execution_environment(task)
         if environment and state.get("execution_environment") != environment:
             frames = [m.get("_light_task_frame") or {} for m in state["messages"] if m.get("_light_task_frame")]
@@ -138,6 +152,10 @@ class SolverTurn:
                     "_context_contract": True,
                     "content": "当前题执行环境（覆盖旧环境路径）：" + json.dumps(environment, ensure_ascii=False)})
             state["execution_environment"] = environment
+
+        from spiritscout.blackboard.research import ensure_contract
+
+        ensure_contract(state, getattr(agent.ctx, 'blackboard', None))
 
         from spiritscout.tools.background import take_notifications
 
@@ -161,6 +179,7 @@ class SolverTurn:
                 {
                     "role": "user",
                     "content": fragment,
+                    "_normal_world": True,
                     **({"_light_kind": "world"} if agent._is_lightweight() else {}),
                 }
             )
@@ -194,11 +213,26 @@ class SolverTurn:
         if pause_gate is not None:
             await pause_gate.wait()
         state = self.state
+        self.plan_revision = task.payload.get('plan_revision', 0)
         boot_value, boot_note = self.boot_value, self.boot_note
         state["turn"] += 1
         turn = state["turn"]
         include_initial_system = not bool(state.get("system_initialized"))
         agent._ensure_progress_guidance(state)
+        if state.get('adaptive_plan_contract_v1') and not state.get('adaptive_plan_loaded'):
+            from spiritscout.ctf.execution_plan import public_plan, read
+
+            current_plan = read(agent.ctx.blackboard, task.task_id, route.route_id)
+            state['adaptive_plan_loaded']=True
+            state['plan_enabled']=bool(current_plan and current_plan.get('enabled',True))
+            if state.pop('plan_restore_boundary',False) and state['plan_enabled']:
+                state['plan_pending_boundary']={'kind':'恢复','scope':str(current_plan.get('revision',0))}
+                state['messages'].append({'role':'user','_context_contract':True,
+                    'content':'已恢复有计划的任务。仅在这次恢复边界核对当前阶段：review 说明剩余未知，或 advance/transition 更新，亦可 suspend。可与下一动作同批，不重放旧实验。'})
+            if current_plan and state.get('executor_plan_revision') != current_plan['revision']:
+                state['messages'].append({'role': 'user', '_context_contract': True,
+                    'content': '当前结构化计划（按稳定 ID 更新，不从正文恢复状态）：' + json.dumps(public_plan(current_plan), ensure_ascii=False)})
+                state['executor_plan_revision'] = current_plan['revision']
         records = (
             agent.ctx.ring.steerings_for(agent.agent_type.value, task_id=task.task_id)
             if agent.ctx.ring is not None
@@ -329,6 +363,16 @@ class SolverTurn:
         calls, lightweight = self._record_response(resp, emitter, directives, reminder)
         if pause_gate is not None:
             await pause_gate.wait()
+        if self.plan_revision != task.payload.get('plan_revision', 0):
+            if calls:
+                return await self._execute_calls(calls, lightweight)
+            notice = '生成期间计划判据已修订，旧结论未采纳；按最新阶段契约继续。'
+            agent._ensure_stage_contract(task, state)
+            state['messages'].append({'role': 'user', 'content': notice})
+            note = agent._extend_or_finish(plan, state, notice)
+            agent._save_inv_state(task, route, state)
+            return StepResult(ok=True, value=boot_value, progress_delta=0.0,
+                              note=agent._merge_note(boot_note, note))
         resolved = await self._resolve_calls(resp, calls, lightweight)
         if isinstance(resolved, StepResult):
             return resolved
@@ -481,6 +525,19 @@ class SolverTurn:
                 turn=state.get("turn", 0),
                 streamed=emitter.has_public_text,
             )
+            ring = getattr(agent.ctx, 'ring', None)
+            if progress and progress.get('discovery_key') and ring is not None:
+                ring.record_discovery(task.task_id, {
+                    **progress['discovery'], 'route_id': route.route_id,
+                    'source': 'agent_self_report'})
+            if progress and ring is not None and (exploration := progress.get('exploration')):
+                key = f"exploration:{route.route_id}:{exploration['intent']}"
+                if (exploration.get('milestone') or exploration.get('state') == 'blocked'
+                        or any(row['key'] == key for row in ring.discoveries_for(task.task_id))):
+                    ring.record_discovery(task.task_id, {
+                        'key': key, 'route_id': route.route_id, 'intent': exploration['intent'],
+                        'state': exploration.get('state'),
+                        'milestone': exploration.get('milestone'), 'source': 'agent_self_report'})
         elif resp.tool_calls:
             progress = publish_progress(
                 agent.ctx.audit,
@@ -541,6 +598,7 @@ class SolverTurn:
         turn = state["turn"]
         if (
             not calls
+            and not task.payload.get('investigation_contract')
             and getattr(agent.flag_manager, "local_only", False)
             and (lightweight or not task.payload.get("followup_goal"))
             and str(resp.content or "").strip()
@@ -654,7 +712,7 @@ class SolverTurn:
                         )
             else:
                 state["empty_replies"] = 0
-        if not calls and lightweight:
+        if not calls and lightweight and not (task.payload.get('investigation_contract') and (resp.content or '').strip()):
             # 结束调查须由模型显式调用完成契约；普通正文、空回复与恢复失败都不是完成信号。
             state["messages"].append(
                 {
@@ -687,6 +745,11 @@ class SolverTurn:
             )
         if not calls:
             summary = (resp.content or "").strip()
+            contract = task.payload.get('investigation_contract')
+            if isinstance(contract, dict) and contract and summary:
+                state['stage_handoff'] = {'status': 'partial', 'reason': summary, 'assessment_source': 'executor',
+                    'evidence_refs': [], 'resolved_unknowns': [],
+                    'remaining_unknowns': list(contract.get('remaining_unknowns') or [])}
             state["conclusion_text"] = summary[:2000]
             state["concluded"] = True
             if not state["conclusion_text"].strip():
@@ -723,8 +786,9 @@ class SolverTurn:
     ) -> StepResult:
         agent, task, route, plan = self.agent, self.task, self.route, self.plan
         state = self.state
-        boot_value, boot_note = self.boot_value, self.boot_note
+        boot_note = self.boot_note
         turn = state["turn"]
+        state.pop('plan_boundary_preapproved',None)
         # 模型可能在暂停后才返回工具提案。等放行后再发布执行开始。
         pause_gate = getattr(agent.ctx, "pause_gate", None)
         if pause_gate is not None:
@@ -748,10 +812,27 @@ class SolverTurn:
                 ],
             },
         )
-        outcomes = await asyncio.gather(
-            *(agent._run_tool_call(task, route, state, call) for call in calls)
-        )
-        total_value = 0.0
+        ring = getattr(agent.ctx, 'ring', None)
+        records = ring.steerings_for(agent.agent_type.value, task_id=task.task_id) if ring else []
+        handoff_pending = ring is not None and ring.stage_handoff_for(task.task_id) is not None
+        current_revision = (getattr(task, 'payload', None) or {}).get('plan_revision', 0)
+        plan_changed = getattr(self, 'plan_revision', current_revision) != current_revision
+        if handoff_pending or plan_changed or any(row['id'] not in (state.get('instruction_state') or {}) for row in records):
+            from spiritscout.ctf.contracts import _ToolOutcome
+
+            # 模型生成期间用户已纠偏：补齐协议结果，下轮先读新指导，不执行过时提案。
+            outcomes = [_ToolOutcome(ok=True, text='生成期间任务指导或计划判据变化，本调用未执行；先处理最新要求。',
+                                     metadata={'not_executed': True}) for _ in calls]
+        else:
+            # 计划先提交，再执行同批实验；保持工具回执与原 tool_call 顺序一致。
+            outcomes = [None] * len(calls)
+            for index, call in enumerate(calls):
+                if call.get('name') == 'update_plan':
+                    outcomes[index] = await agent._run_tool_call(task, route, state, call)
+            pending = [index for index, call in enumerate(calls) if call.get('name') != 'update_plan']
+            executed = await asyncio.gather(*(agent._run_tool_call(task, route, state, calls[index]) for index in pending))
+            for index, outcome in zip(pending, executed):
+                outcomes[index] = outcome
         notes: list[str] = []
         findings: list[dict[str, Any]] = []
         empty_streak = int(state.get("empty_streak") or 0)
@@ -770,33 +851,8 @@ class SolverTurn:
                 {
                     "role": "tool",
                     "tool_call_id": call.get("id") or "call_0",
-                    # 参数契约按需查询后必须完整可读，不能把 schema JSON 截成半段。
-                    "content": text
-                    if (
-                        result_name in SKILL_NAMES | NAMES
-                        or result_name
-                        in {
-                            "mcp_search",
-                            "http_response_read",
-                            "tool_lookup",
-                            "tool_help",
-                            "history_read",
-                            "ai_inspect",
-                        }
-                        or not lightweight
-                        or result_name
-                        in {
-                            "shell",
-                            "python",
-                            "source_manifest",
-                            "verify_patch",
-                            "edit_source",
-                            "build_patch",
-                            "source_context",
-                            "source_scan",
-                        }
-                    )
-                    else text[:_TOOL_RESULT_CAP],
+                    # 最新工具结果不再按工具名二次裁剪；上下文投影负责窗口压力。
+                    "content": text,
                     **(
                         {
                             "_context_contract": True,
@@ -810,7 +866,6 @@ class SolverTurn:
                 }
             )
             agent._observe_tool_result(state, call, out)
-            total_value += out.value
             findings.extend(out.findings)
             if out.note:
                 notes.append(out.note)
@@ -832,6 +887,28 @@ class SolverTurn:
                     **out.metadata,
                 },
             )
+        if state.get('plan_enabled'):
+            resumed = []
+            observed = state.setdefault('plan_wait_resumptions', {})
+            for call, out in zip(calls, outcomes):
+                if call.get('name') not in {'shell_wait','task_wait'} or out.metadata.get('not_executed'):
+                    continue
+                if not (out.metadata.get('matched') is True or out.metadata.get('wait_interrupted') is True
+                        or out.metadata.get('status') in {'completed','failed','stopped'}):
+                    continue
+                args = call.get('arguments') or {}
+                token = json.dumps([call['name'], args.get('job_id') or args.get('task_id'),
+                    args.get('contains'), args.get('stream'), out.metadata.get('status'),
+                    out.metadata.get('matched'), out.metadata.get('wait_interrupted')], ensure_ascii=False)
+                if token not in observed:
+                    observed[token] = True
+                    resumed.append(token)
+            if resumed:
+                state['plan_pending_boundary']={'kind':'等待结果恢复','scope':json.dumps(resumed,ensure_ascii=False)}
+                state['plan_boundary_reviews']={}
+                state.pop('plan_boundary_preapproved',None)
+                state['messages'][-1]['content'] += '\n计划已启用，等待结果现已恢复；下一步用 review/advance/transition 对账，或 suspend 计划。普通结果不自动完成事项。'
+        state.pop('plan_boundary_preapproved',None)
         state["empty_streak"] = (
             (empty_streak + 1)
             if outcomes and all(o.ok and o.empty for o in outcomes)
@@ -845,18 +922,21 @@ class SolverTurn:
             agent._finish_accepted(task, route, state, summary)
             return StepResult(
                 ok=True,
-                value=min(boot_value + total_value, 1.0),
-                progress_delta=_TURN_PROGRESS,
+                value=1.0,
+                progress_delta=1.0,
                 findings=findings,
                 final_note=True,
                 note=agent._merge_note(boot_note, summary),
             )
+        handoff = agent._finish_stage_handoff(task, route, state)
+        if handoff is not None:
+            return handoff
         note = agent._extend_or_finish(plan, state, note)
         agent._save_inv_state(task, route, state)
         return StepResult(
             ok=True,
-            value=min(boot_value + total_value, 1.0),
-            progress_delta=_TURN_PROGRESS,
+            value=0.0,
+            progress_delta=0.0 if outcomes and all(o.metadata.get('not_executed') for o in outcomes) else _TURN_PROGRESS,
             findings=findings,
             note=agent._merge_note(boot_note, note[:300]),
         )

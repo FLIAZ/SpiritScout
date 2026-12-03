@@ -30,6 +30,7 @@ from spiritscout.core.models import (
     BlackboardLayer,
     RunMode,
 )
+from spiritscout.core.runtime_manifest import build_runtime_manifest
 from spiritscout.gateway import (
     ModelGateway,
     ModelRegistry,
@@ -178,6 +179,11 @@ def _bind_asset_memory(
     ) -> None:
         from spiritscout.resources.store import record_asset
 
+        if layer == BlackboardLayer.TOPOLOGY and data.get('kind') == 'exploration':
+            audit.log('research.change', str(data.get('agent_id') or 'research'), {
+                'record_id': record_id, 'version': version,
+                **{key: data[key] for key in ('task_id', 'route_id', 'node_type', 'state', 'criteria',
+                                             'mechanism', 'evidence_refs', 'parent_refs') if key in data}})
         asset = record_asset(layer.value, data)
         if asset is None:
             return
@@ -197,52 +203,16 @@ def _bind_asset_memory(
             )
 
     blackboard.record_observer = collect_asset
-    on_demand = authorization.mode == RunMode.SRC
-    project_id = resources.project_for_session(Path(cfg.workspace.root).name) if on_demand else ""
-    blackboard.write(BlackboardLayer.TOPOLOGY, "history-policy", {"on_demand": on_demand, "project_id": project_id},
+    from spiritscout.resources.store import project_context
+
+    project_id = resources.project_for_session(Path(cfg.workspace.root).name)
+    blackboard.write(BlackboardLayer.TOPOLOGY, "history-policy", {"on_demand": True, "project_id": project_id},
                      updated_by="runtime")
-    if on_demand:
-        from spiritscout.resources.store import project_context
-
-        if project_id:
-            memory = resources.project_memory(project_id, asset_limit=0, finding_limit=0)
-            if memory:
-                blackboard.write(BlackboardLayer.TOPOLOGY, "project-memory", project_context(memory),
-                                 updated_by="project-memory")
-        return
-    # 只导入历史参考摘要；不复制凭据、Flag 或此前授权。
-    from urllib.parse import urlsplit
-
-    hosts = {
-        value.lstrip("*.").lower() for value in authorization.scope.allowed_domains
-    }
-    hosts.update(urlsplit(value).hostname for value in authorization.scope.allowed_urls)
-    prior = []
-    for host in sorted(value for value in hosts if value)[:3]:
-        prior.extend(resources.assets(host=host, limit=8)["items"])
-    if prior:
-        blackboard.write(
-            BlackboardLayer.TOPOLOGY,
-            "historical-assets",
-            {
-                "items": prior,
-                "note": "跨会话历史参考，均未在本次会话复核；内容可能变化，不能据此声称漏洞仍存在或沿用授权。",
-            },
-            updated_by="asset-memory",
-        )
-    # 同项目共享记忆：分类摘要，不含 scope/凭据；未复核且不构成授权。
-    # 会话目录名即 session_id（web 层 _session_cfg 已把 workspace 指到会话目录）。
-    session_id = Path(cfg.workspace.root).name
-    project_id = resources.project_for_session(session_id)
     if project_id:
-        memory = resources.project_memory(project_id)
+        memory = resources.project_memory(project_id, asset_limit=0, finding_limit=0)
         if memory:
-            blackboard.write(
-                BlackboardLayer.TOPOLOGY,
-                "project-memory",
-                memory,
-                updated_by="project-memory",
-            )
+            blackboard.write(BlackboardLayer.TOPOLOGY, "project-memory", project_context(memory),
+                             updated_by="project-memory")
 
 
 def _create_executor(
@@ -383,7 +353,9 @@ async def build_infra(
         raise PolicyViolation(
             "授权信息未经人工确认（human_confirmed=false），拒绝启动（G1）"
         )
+    manifest = build_runtime_manifest(cfg, models, mode=authorization.mode.value, agent_models=agent_models)
     audit = AuditLogger(cfg.audit_log_path)
+    audit.log("runtime.manifest", "runtime", manifest)
     audit.log(
         "system.lifecycle",
         "runtime",
@@ -514,6 +486,8 @@ async def build_infra(
 
         journal = ExecutionJournal(blackboard, workspace, new_id("run"))
         journal.activate_run(run_lock)
+        journal.checkpoint("runtime_manifest", journal.run_id, "active", manifest)
+        gateway.runtime_manifest_id = manifest["manifest_id"]
         shared_ring = ring if ring is not None else RingLedger(audit)
         shared_ring.bind_blackboard(blackboard)
         registry = ToolRegistry(
@@ -563,6 +537,8 @@ async def build_infra(
             "guard_root": str(getattr(cfg.workspace, "guard_root", "") or ""),
             "resources": resources,
             "experience": experience,
+            "_history_blackboard": blackboard,
+            "_history_require_sources": True,
         }
         from spiritscout.tools.web_search import (
             SEARCH_SPEC,
@@ -607,6 +583,9 @@ async def build_infra(
         _register_builtin_tools(
             registry, cfg, blackboard, workspace, builtin_ctx, audit, pause_gate
         )
+        from spiritscout.traffic.reference import register as register_reference_proxies
+
+        register_reference_proxies(registry, mcp_tools)
         # 移除已从注册表删除的角色模型指派，并记录审计。
         bound = dict(agent_models or {})
         known_registry = ModelRegistry(models)

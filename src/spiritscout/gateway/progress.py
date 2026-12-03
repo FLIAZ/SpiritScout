@@ -20,6 +20,13 @@ EXPLORATION_PROGRESS_GUIDANCE = (
 
 FORMAT_GUIDANCE = '正文用自然语言；探索变化时按前述格式在末尾附 exploration JSON，JSON 不进入用户正文。'
 
+JSON_PROGRESS_GUIDANCE = (
+    '保持本轮原有决策 JSON；有实际进展时先在顶层 progress 写简短中文正文，说明当前正在验证什么、'
+    '已观察到的结果及意义、下一步或阻碍。工具调用轮也可附带，不等任务结束才汇报。'
+    '正文不复述思考过程、完整参数或秘密，不把计划说成已执行；没有新进展可省略，'
+    '不为汇报单独调用工具、模型或增加回合。探索变化时在同一对象附 exploration 元数据。'
+)
+
 INLINE_DISCOVERY_GUIDANCE = (
     '探索图展示以本条为准：重要发现/反证/转向随本轮已有决策附带 discovery，'
     'JSON 决策直接加该字段；原生工具决策在已有公开正文末尾另起一行附 '
@@ -196,6 +203,25 @@ def public_exploration(value: Any) -> dict[str, Any] | None:
             result[key] = value[key].strip()[:limit]
     if isinstance(value.get('state'), str) and value['state'] in {'running', 'blocked', 'supported', 'refuted', 'exhausted', 'closed'}:
         result['state'] = value['state']
+    if 'criteria' in value:
+        from spiritscout.blackboard.exploration import criteria
+
+        try:
+            result['criteria'] = criteria(value['criteria'], node_type='attempt', state=result.get('state', 'running'))
+        except ValueError:
+            return None
+    if 'evidence_refs' in value:
+        refs = value['evidence_refs']
+        if not isinstance(refs, list) or len(refs) > 32 or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+            return None
+        result['evidence_refs'] = list(dict.fromkeys(refs))
+    if 'mechanism' in value:
+        from spiritscout.blackboard.research import normalize
+
+        try:
+            result['mechanism'] = normalize(value['mechanism'])
+        except ValueError:
+            return None
     milestone = value.get('milestone')
     if (isinstance(milestone, dict)
             and milestone.get('kind') in ('discovery', 'breakthrough', 'turning_point')
@@ -314,7 +340,7 @@ def publish_progress(audit: Any, actor: str, content: str, **context: Any) -> di
     if not detail.get('task_id'):
         return
     if not text:
-        return {**detail, 'discovery_key': discovery_key} if discovery_key else None
+        return {**detail, 'discovery_key': discovery_key, 'discovery': parsed['discovery']} if discovery_key else None
     detail = {**detail, 'text': text, **({'exploration': exploration} if exploration else {})}
     audit.log('agent.progress', actor, detail)
-    return {**detail, **({'discovery_key': discovery_key} if discovery_key else {})}
+    return {**detail, **({'discovery_key': discovery_key, 'discovery': parsed['discovery']} if discovery_key else {})}

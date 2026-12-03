@@ -20,6 +20,7 @@ def decision_event_view(world: dict[str, Any]) -> dict[str, Any]:
         "business_complexity": summary.get("business_complexity"),
         "js_surface": summary.get("js_surface"),
         "api_surface": summary.get("api_surface"),
+        "api_coverage_revision": (world.get('api_coverage') or {}).get('revision'),
         "auth_surface": summary.get("auth_surface"),
         "action_signals": summary.get("action_signals"),
         "hypothesis_counts": hypotheses.get("counts"),

@@ -12,7 +12,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 from spiritscout.agents.sub.base import RoutePlan, StepResult, SubAgent
-from spiritscout.blackboard.hypotheses import resolve as resolve_hypothesis
 from spiritscout.core.ids import new_id
 from spiritscout.core.models import (
     AgentType,
@@ -71,102 +70,12 @@ class WebVulnAgent(SubAgent):
     # ------------------------------------------------------------ 路线模板
 
     def route_templates(self, task: Task) -> list[RoutePlan]:
-        if getattr(getattr(self.ctx, "policy", None), "mode", None) == RunMode.SRC:
-            return [RoutePlan(
-                name="contract_hypothesis_test",
-                strategy="根据任务与现场自主搜集、提出假设并验证，保留真实请求与可追溯证据",
-                steps=[{"action": "hypothesis_investigate"}],
-            )]
-        endpoints = self._collect_endpoints(task)
-        business = self._business_context()
-        routes: list[RoutePlan] = []
-        contract = task.payload.get("investigation_contract")
-        contract = contract if isinstance(contract, dict) else {}
-        resolved = resolve_hypothesis(
-            self.ctx.blackboard, str(contract.get("hypothesis_ref") or ""))
-        hypothesis = resolved[1] if resolved else {}
-        test_type = str(hypothesis.get("test_type") or "").strip().lower()
-        subject = str(hypothesis.get("subject") or "").strip()
-        if subject:
-            focused = [(endpoint, params) for endpoint, params in endpoints
-                       if endpoint == subject or endpoint.rstrip("/") == subject.rstrip("/")]
-            endpoints = focused or endpoints
-        fixtures = self._boundary_fixtures(subject) if test_type in {
-            "idor", "authorization", "business_logic", "access_control"} else []
-        if not resolved:
-            routes.append(RoutePlan(
-                name="hypothesis_required",
-                strategy="攻击任务必须引用当前会话可证伪漏洞假设，不执行全接口例行扫描",
-                steps=[{"action": "context_gap", "reason": "missing_hypothesis"}],
-            ))
-        elif (str(contract.get("next_minimal_experiment") or "").strip()
-              and test_type not in {"sqli", "xss", "ssrf"} and not fixtures):
-            routes.append(RoutePlan(
-                name="contract_hypothesis_test",
-                strategy="按已引用假设执行具体最小对照；缺合法基线、身份或授权时报告阻塞，不退化为页面走访",
-                steps=[{"action": "hypothesis_investigate"}],
-            ))
-        elif test_type in {"idor", "authorization", "business_logic", "access_control"}:
-            routes.append(RoutePlan(
-                name="business_boundary_hypothesis",
-                strategy="权限假设只比较同一资源的双身份真实只读流量，不重放认证请求或枚举对象",
-                steps=([{"action": "boundary_compare", "fixture": fixture,
-                         "subject": subject, "test_type": test_type}
-                        for fixture in fixtures]
-                       or [{"action": "context_gap", "reason": "missing_boundary_fixture",
-                            "test_type": test_type, "subject": subject}]),
-            ))
-        elif not endpoints or not business.get("ready_for_testing"):
-            routes.append(RoutePlan(
-                name="coverage_gap",
-                strategy="当前假设缺少真实接口、输入或业务流程证据，停止主动猜测",
-                steps=[{"action": "context_gap", "reason": "missing_surface",
-                        "test_type": test_type}],
-            ))
-        elif test_type in {"sqli", "sql_injection", "sql-injection"}:
-            routes.append(RoutePlan(
-                name="sqli_hypothesis_test",
-                strategy="只验证当前 SQL 注入假设：控制组、变异组和反证条件成对执行",
-                steps=[{"action": "sqli_probe", "endpoint": ep, "params": ps}
-                       for ep, ps in endpoints],
-            ))
-        elif test_type in {"xss", "reflected_xss", "reflected-xss"}:
-            routes.append(RoutePlan(
-                name="xss_hypothesis_test",
-                strategy="只验证当前反射型 XSS 假设，唯一 canary 原样反射才形成支持信号",
-                steps=[{"action": "xss_probe", "endpoint": ep, "params": ps}
-                       for ep, ps in endpoints],
-            ))
-        elif test_type == "ssrf":
-            steps = [{"action": "ssrf_probe", "endpoint": ep, "params": ps}
-                     for ep, ps in endpoints
-                     if SSRF_PARAM_HINTS & {p.lower() for p in ps}]
-            routes.append(RoutePlan(
-                name="ssrf_hypothesis_test",
-                strategy="只验证当前 SSRF 假设，使用授权目标内 canary，不请求第三方地址",
-                steps=steps or [{"action": "context_gap", "reason": "missing_ssrf_parameter",
-                                 "test_type": test_type}],
-            ))
-        else:
-            routes.append(RoutePlan(
-                name="unsupported_hypothesis",
-                strategy="保留当前假设并明确能力缺口，不退化成 SQLi/XSS 全量扫",
-                steps=[{"action": "context_gap", "reason": "unsupported_hypothesis",
-                        "test_type": test_type}],
-            ))
-        clues = self.ctx.blackboard.query(BlackboardLayer.RECON_CLUE, limit=200)
-        hit_clues = [c for c in clues
-                     if c["data"].get("clue_type") == "sensitive_path"
-                     and c["data"].get("detail", {}).get("exposure_confirmed")]
-        if hit_clues:
-            # 弹性路线：侦察线索跟进（敏感路径 → 信息泄露候选）
-            routes.append(RoutePlan(
-                name="clue_followup",
-                strategy="交付可核验结果：敏感路径暴露的确认或排除"
-                         "（内容证据判定，仅可达不构成泄露）",
-                steps=[{"action": "clue_verify", "clue": c["data"]} for c in hit_clues],
-            ))
-        return routes
+        # 新任务统一自主调查；下方确定性处理器只兼容已保存的旧路线。
+        return [RoutePlan(
+            name="contract_hypothesis_test",
+            strategy="围绕目标、可控输入、处理链与信任边界自主调查，按证据选择和修订假设",
+            steps=[{"action": "hypothesis_investigate"}],
+        )]
 
     # ------------------------------------------------------------ 单步执行
 
@@ -197,6 +106,13 @@ class WebVulnAgent(SubAgent):
         result = await self._step_investigate(task, step)
         decision = getattr(self, "_completion_assessments", {}).get(task.task_id, {})
         if decision.get("findings"):
+            if getattr(getattr(self.ctx, "policy", None), "mode", None) != RunMode.SRC:
+                from spiritscout.agents.sub.findings import publish_findings
+
+                result.findings = await asyncio.to_thread(
+                    publish_findings, self.ctx, task, decision, actor=self.agent_id,
+                    agent_type=self.agent_type,
+                    observations=getattr(self, "_task_observations", {}).get(task.task_id, []))
             return result
         # 兼容旧会话的双身份 signals；新调查直接交付任意漏洞类型的 findings。
         signals = decision.get("signals")

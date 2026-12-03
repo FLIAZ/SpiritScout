@@ -40,6 +40,104 @@ def response(decision):
 
 
 class AssetCampaignTests(unittest.IsolatedAsyncioTestCase):
+    def test_report_field_compatibility_and_http_evidence_contract(self):
+        from pydantic import ValidationError
+
+        from spiritscout.assets.reports import CollectedAsset, http_attributes
+
+        item = CollectedAsset.model_validate({'value': 'api.fixture.test', 'evidence_ref': 'execution-1',
+            'http_error': ['HTTPS failed', 'HTTP failed'], 'server_content_type': 'text/html'})
+        self.assertEqual(item.http_error, 'HTTPS failed\nHTTP failed')
+        self.assertEqual(item.content_type, 'text/html')
+        failed = http_attributes(item, failure=item.http_error, evidence=True)
+        self.assertEqual(failed['verification_status'], 'verification_failed')
+        self.assertIsNone(failed['http_status'])
+        for status, origin, expected in [(200, '', 'http_responded'), (302, 'target', 'http_responded'),
+            (500, 'target', 'http_responded'), (502, 'target', 'http_responded'),
+            (502, 'session_proxy', 'verification_failed'), (502, '', 'unverified')]:
+            with self.subTest(status=status, origin=origin):
+                item = CollectedAsset(value='api.fixture.test', evidence_ref='execution-1',
+                                      verification_status='http_alive', http_status=status)
+                attrs = http_attributes(item, status=status, source=origin, evidence=True)
+                self.assertEqual(attrs['verification_status'], expected)
+                self.assertEqual(attrs['http_status'], status if expected == 'http_responded' else None)
+        for fields in ({'http_status': True}, {'http_error': [42]}, {'unknown': 'value'},
+                       {'http_status': 200, 'status_code': 502}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                CollectedAsset(value='api.fixture.test', evidence_ref='execution-1', **fields)
+
+    def test_legacy_live_labels_and_proxy_statuses_do_not_create_target_success(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = ResourceStore(Path(root))
+            project = store.create_project('历史状态一致性')
+            campaign = store.create_asset_campaign(project['project_id'], ['fixture.test'], {})
+            states = [('missing', {'verification_status': 'http_alive'}),
+                      ('proxy', {'verification_status': 'http_alive', 'http_status': 502,
+                                 'response_source': 'session_proxy'}),
+                      ('target', {'http_status': 502, 'response_source': 'target', 'verification_status': 'http_alive'})]
+            for name, attrs in states:
+                store.observe({'value': name + '.fixture.test', 'asset_type': 'domain', 'attrs': attrs},
+                              f"asset-campaign:{campaign['campaign_id']}:{name}", project_id=project['project_id'])
+            assets = {a['value']: a for a in store.asset_campaign_targets(campaign['campaign_id'])['targets']}
+            for name in ('missing', 'proxy'):
+                self.assertIsNone(assets[name + '.fixture.test']['http_status'])
+                self.assertNotIn(assets[name + '.fixture.test']['verification_status'], ('http_alive', 'http_responded'))
+            self.assertEqual(assets['target.fixture.test']['http_status'], 502)
+            self.assertEqual(assets['target.fixture.test']['verification_status'], 'http_responded')
+
+    async def test_report_rejections_reach_model_and_repair_existing_rows_without_recollection(self):
+        for repair in (False, True):
+            with self.subTest(repair=repair), tempfile.TemporaryDirectory() as root:
+                cfg = config(Path(root))
+                store = ResourceStore(cfg.resources.root)
+                project = store.create_project('报告回执')
+                campaign = store.create_asset_campaign(project['project_id'], ['fixture.test'], {})
+                report = None
+                writes, chats = 0, 0
+                async def sandbox(**kwargs):
+                    nonlocal writes
+                    rows = ([{'value': 'good.fixture.test', 'status_code': 200, 'server_content_type': 'text/html'},
+                             {'value': 'unknown.fixture.test', 'verification_status': 'http_alive'}] +
+                            [{'value': f'bad{i}.fixture.test', 'unknown_column': 'sensitive-field-value'} for i in range(10)]
+                            if writes == 0 else [{'value': f'bad{i}.fixture.test', 'http_status': 302} for i in range(10)])
+                    with report.open('a') as out:
+                        for row in rows:
+                            out.write(json.dumps(row) + '\n')
+                    writes += 1
+                    return ToolResult(tool='sandbox_exec', ok=True, returncode=1 if writes == 1 else 0)
+                async def chat(gateway, messages, **kwargs):
+                    nonlocal report, chats
+                    chats += 1
+                    text = json.dumps(messages)
+                    if chats == 1:
+                        report = Path(json.loads(messages[-1]['content'])['snapshot']['asset_report_file'])
+                    else:
+                        self.assertIn('registration_feedback', text)
+                        self.assertIn('unknown_column', text)
+                        self.assertNotIn('sensitive-field-value', text)
+                    if chats == 1 or repair and chats == 2:
+                        return response({'tool': {'name': 'sandbox_exec', 'arguments': {
+                            'code': f'append-existing-{chats}', 'language': 'python', 'action': 'analysis'}}})
+                    return response({'finish': 'completed', 'reason': '已有报告处理结束'})
+                with patch('spiritscout.infrastructure.sandbox_exec', new=sandbox), \
+                     patch('spiritscout.gateway.gateway.ModelGateway.chat', new=chat):
+                    manager = AssetCampaignManager(store, cfg, [ModelEntry(model='fixture', provider='mock')])
+                    manager.start(campaign['campaign_id'], model='fixture')
+                    await asyncio.wait_for(manager._running[campaign['campaign_id']].task, 10)
+                saved = store.asset_campaign(campaign['campaign_id'])
+                self.assertEqual(saved['status'], 'completed' if repair else 'completed_with_errors')
+                self.assertEqual(saved['stats']['registration_failed'], 10)
+                self.assertEqual(saved['stats']['registration_pending'], 0 if repair else 10)
+                self.assertEqual(saved['stats']['failed'], 1)
+                self.assertEqual(chats, 3 if repair else 2, '登记回执复用原决策循环，不增加额外评审')
+                assets = {a['value']: a for a in store.asset_campaign_targets(campaign['campaign_id'])['targets']}
+                self.assertEqual(assets['good.fixture.test']['content_type'], 'text/html')
+                self.assertEqual(assets['good.fixture.test']['http_status'], 200)
+                self.assertEqual(assets['unknown.fixture.test']['verification_status'], 'unverified')
+                self.assertEqual(len(assets), 12 if repair else 2)
+                warnings = [e for e in store.asset_campaign_events(campaign['campaign_id']) if e['level'] == 'warning']
+                self.assertLessEqual(len(warnings), 4, '相同批次错误聚合反馈，不能逐条刷屏')
+
     async def test_ai_selects_engine_then_registers_only_supported_assets(self):
         with tempfile.TemporaryDirectory() as root:
             cfg = config(Path(root))
@@ -486,6 +584,7 @@ class AssetCampaignTests(unittest.IsolatedAsyncioTestCase):
         from contextlib import asynccontextmanager
 
         from spiritscout.assets.export import asset_csv
+        from spiritscout.traffic.proxy import SessionProxy
 
         for fallback in (False, True):
             with self.subTest(fallback=fallback), tempfile.TemporaryDirectory() as root:
@@ -497,6 +596,9 @@ class AssetCampaignTests(unittest.IsolatedAsyncioTestCase):
                 closed = []
                 @asynccontextmanager
                 async def egress(store, session):
+                    proxy = SessionProxy(session.workspace)
+                    self.assertTrue(proxy.root.is_dir(), '启动出口前必须准备好收集工作区')
+                    proxy.ready.cancel()
                     session.request['proxy_binding'].update(exit_ip='203.0.113.8')
                     try:
                         yield
@@ -573,6 +675,28 @@ class AssetCampaignTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([a['data']['value'] for a in assets], ['chosen.fixture.test'])
                 self.assertEqual(assets[0]['data']['scope_status'], 'allowed_test')
                 self.assertEqual(assets[0]['data']['attrs']['http_status'], 403)
+                from spiritscout.gateway.world_state import snapshot as world_snapshot
+
+                context = world_snapshot(blackboard=bb)['intelligence_summary']['asset_handoff']
+                self.assertEqual(context['source'], 'asset_collection')
+                self.assertEqual(context['states_in_asset_window'], {'http_responded': 1})
+                before = bb.query(BlackboardLayer.ASSET)
+                self.assertEqual(world_snapshot(blackboard=bb)['intelligence_summary']['asset_handoff'], context)
+                self.assertEqual(bb.query(BlackboardLayer.ASSET), before, '投影不补探测、不改原始验证状态')
+                for state in ('unresolved', 'verification_failed'):
+                    item = {**snapshot['targets'][0], 'verification_status': state, 'http_status': None}
+                    replay = workspace / state
+                    replay.mkdir()
+                    await materialize_handoff({**snapshot, 'targets': [item]}, replay, replay / 'bb.db')
+                    restored = Blackboard(replay / 'bb.db')
+                    try:
+                        observed = world_snapshot(blackboard=restored)['intelligence_summary']['asset_handoff']
+                        self.assertEqual(observed['states_in_asset_window'], {state: 1})
+                        raw = restored.query(BlackboardLayer.ASSET)[0]['data']['attrs']
+                        self.assertEqual(raw['verification_status'], state)
+                        self.assertIsNone(raw['http_status'])
+                    finally:
+                        await restored.aclose()
             finally:
                 await bb.aclose()
             from spiritscout.core.models import RunMode

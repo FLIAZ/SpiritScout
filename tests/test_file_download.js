@@ -46,5 +46,12 @@ function setup(picker, fetch) {
   const reportFallback=setup(null,async()=>({ok:true,headers:{get:()=>""},blob:async()=>({})}));
   await reportFallback.cards.saveFile("/api/sessions/one/report/download");
   assert.equal(reportFallback.downloads[0].name,"报告.md");
+  const titledReport=setup(async options=>{
+    assert.equal(options.suggestedName,"Expression.md");
+    throw Object.assign(new Error("cancel"),{name:"AbortError"});
+  },async()=>{throw new Error("cancelled picker must not download");});
+  await titledReport.cards.saveFile("/api/sessions/one/report/download","Expression.md");
+  await reportFallback.cards.saveFile("/api/sessions/one/report/download","Expression.md");
+  assert.equal(reportFallback.downloads[1].name,"Expression.md");
   console.log("file download: gesture ordering, streaming, cancellation, fallback and write failures passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});

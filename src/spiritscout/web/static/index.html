@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<script defer src="/static/js/i18n.en.js?v=20261121-console-refinement"></script>
+<script defer src="/static/js/i18n.en.js?v=20261124-release-check"></script>
 <script defer src="/static/js/i18n.js?v=20261108-language-icon"></script>
 <meta name="spiritscout-version" content="__SPIRITSCOUT_VERSION__">
-<script type="module" src="/static/app/session.js?v=20261121-side-chat-focus"></script>
+<script type="module" src="/static/app/session.js?v=20261124-command-anchor"></script>
 <link rel="stylesheet" href="/static/css/proxy-pool.css?v=20261110d">
 <script defer src="/static/js/proxy-pool.js?v=20261121-console-refinement"></script>
 <title>灵枢 SpiritScout</title>
 <link rel="stylesheet" href="/static/css/base.css?v=20261119-motion-audit">
 <link rel="stylesheet" href="/static/css/updates.css?v=20261120-soft-dialog">
 <link rel="stylesheet" href="/static/css/dashboard.css?v=20261107-layout-spacing">
-<link rel="stylesheet" href="/static/css/views.css?v=20261121-side-chat-focus">
+<link rel="stylesheet" href="/static/css/views.css?v=20261124-rolling-plan">
 <link rel="stylesheet" href="/static/css/composer-commands.css?v=20261107-commands">
 <link rel="stylesheet" href="/static/css/deliverables.css?v=20261119-motion-audit">
 <link rel="stylesheet" href="/static/css/resources.css?v=20261119-motion-audit">
@@ -22,10 +22,10 @@
 <link rel="stylesheet" href="/static/css/projects.css?v=20261119-progress-spacing">
 <link rel="stylesheet" href="/static/css/traffic.css?v=20261121-traffic-read-only">
 <link rel="stylesheet" href="/static/css/background-tasks.css?v=20261121-command-archive">
-<link rel="stylesheet" href="/static/css/home.css?v=20261121-console-refinement">
+<link rel="stylesheet" href="/static/css/home.css?v=20261122-challenge-order">
 <link rel="stylesheet" href="/static/css/console-insights.css?v=20261119-motion-audit">
 <link rel="stylesheet" href="/static/css/schedules.css?v=20261107-layout-spacing">
-<link rel="stylesheet" href="/static/css/motion.css?v=20261120-soft-content">
+<link rel="stylesheet" href="/static/css/motion.css?v=20261123-plan">
 <script defer src="/static/js/motion.js?v=20261119-motion-audit"></script>
 <link rel="stylesheet" href="/static/css/i18n.css?v=20261108-language-icon">
 <link rel="stylesheet" href="/static/css/system-resources.css?v=20261120-resources">
@@ -33,7 +33,7 @@
 <script defer src="/static/js/sidebar.js?v=20261120-sidebar-fit"></script>
 <link rel="stylesheet" href="/static/app/session.css?v=20261121-side-chat-focus">
 <link rel="stylesheet" href="/static/css/session-navigation.css?v=20261120-mode-navigation">
-<link rel="stylesheet" href="/static/css/content.css?v=20261121-side-chat-focus">
+<link rel="stylesheet" href="/static/css/content.css?v=20261126-composer-focus">
 </head>
 <body>
 <div id="app">
@@ -149,27 +149,27 @@
         </fieldset>
         <section id="c-ctf-challenge" class="ctf-challenge" hidden aria-labelledby="ctf-challenge-title">
           <header class="ctf-challenge-head"><span class="ctf-challenge-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4m0 1c5-5 9 5 14 0v10c-5 5-9-5-14 0"/></svg></span><div><h2 id="ctf-challenge-title">题目资料</h2><p>按题面填写，留空的部分交给 Agent 探索。</p></div><span class="ctf-challenge-badge">选填</span></header>
-        <fieldset id="c-ctf-types" class="ctf-types" hidden aria-describedby="ctf-types-hint">
-          <legend title="可多选；留空由 Agent 自主判断">题型（选填）</legend>
-          <p id="ctf-types-hint" class="sr-only">只提示优先方向，不限制 Agent 的工具和后续发挥；留空由 Agent 自主判断。</p>
-          <div class="ctf-type-options">
-            <label><input type="checkbox" name="ctf-type" value="Web"><span>Web</span></label>
-            <label><input type="checkbox" name="ctf-type" value="Pwn"><span>Pwn</span></label>
-            <label><input type="checkbox" name="ctf-type" value="Reverse"><span>Reverse · 逆向</span></label>
-            <label><input type="checkbox" name="ctf-type" value="Crypto"><span>Crypto · 密码</span></label>
-            <label><input type="checkbox" name="ctf-type" value="Misc"><span>Misc · 综合</span></label>
-            <label><input type="checkbox" name="ctf-type" value="IoT"><span>IoT · 物联网</span></label>
-            <label><input type="checkbox" name="ctf-type" value="AI 安全"><span>AI 安全</span></label>
-            <label><input type="checkbox" name="ctf-type" value="移动安全"><span>移动安全</span></label>
-            <label><input type="checkbox" name="ctf-type" value="区块链"><span>区块链</span></label>
-            <label><input type="checkbox" name="ctf-type" value="取证"><span>取证</span></label>
-          </div>
-          <label class="ctf-type-extra" for="c-ctf-type-note">补充题型（选填）</label>
-          <input id="c-ctf-type-note" type="text" maxlength="2000" placeholder="其他题型或方向…">
-        </fieldset>
           <div class="ctf-challenge-grid">
-            <label class="ctf-challenge-field" for="c-ctf-name"><span>题目名称</span><input id="c-ctf-name" type="text" maxlength="80" placeholder="例如：登录迷局"></label>
-            <label class="ctf-challenge-field" for="c-ctf-address"><span>题目地址</span><input id="c-ctf-address" type="text" maxlength="2000" spellcheck="false" placeholder="URL、主机与端口或连接指令"></label>
+            <label class="ctf-challenge-field ctf-challenge-wide" for="c-ctf-name"><span>题目名称</span><input id="c-ctf-name" type="text" maxlength="80" placeholder="例如：登录迷局"></label>
+            <fieldset id="c-ctf-types" class="ctf-types ctf-challenge-wide" hidden aria-describedby="ctf-types-hint">
+              <legend title="可多选；留空由 Agent 自主判断">题型（选填）</legend>
+              <p id="ctf-types-hint" class="sr-only">只提示优先方向，不限制 Agent 的工具和后续发挥；留空由 Agent 自主判断。</p>
+              <div class="ctf-type-options">
+                <label><input type="checkbox" name="ctf-type" value="Web"><span>Web</span></label>
+                <label><input type="checkbox" name="ctf-type" value="Pwn"><span>Pwn</span></label>
+                <label><input type="checkbox" name="ctf-type" value="Reverse"><span>Reverse · 逆向</span></label>
+                <label><input type="checkbox" name="ctf-type" value="Crypto"><span>Crypto · 密码</span></label>
+                <label><input type="checkbox" name="ctf-type" value="Misc"><span>Misc · 综合</span></label>
+                <label><input type="checkbox" name="ctf-type" value="IoT"><span>IoT · 物联网</span></label>
+                <label><input type="checkbox" name="ctf-type" value="AI 安全"><span>AI 安全</span></label>
+                <label><input type="checkbox" name="ctf-type" value="移动安全"><span>移动安全</span></label>
+                <label><input type="checkbox" name="ctf-type" value="区块链"><span>区块链</span></label>
+                <label><input type="checkbox" name="ctf-type" value="取证"><span>取证</span></label>
+              </div>
+              <label class="ctf-type-extra" for="c-ctf-type-note">补充题型（选填）</label>
+              <input id="c-ctf-type-note" type="text" maxlength="2000" placeholder="其他题型或方向…">
+            </fieldset>
+            <label class="ctf-challenge-field ctf-challenge-wide" for="c-ctf-address"><span>题目地址</span><input id="c-ctf-address" type="text" maxlength="2000" spellcheck="false" placeholder="URL、主机与端口或连接指令"></label>
             <label class="ctf-challenge-field ctf-challenge-description" for="c-ctf-description"><span>题目描述</span><textarea id="c-ctf-description" rows="4" maxlength="16000" placeholder="粘贴题目原文、背景与解题要求…"></textarea></label>
             <label class="ctf-challenge-field ctf-challenge-hint" for="c-ctf-hint"><span>题目提示 <small>Hint</small></span><textarea id="c-ctf-hint" rows="4" maxlength="8000" placeholder="赛方给出的提示或补充线索…"></textarea></label>
           </div>
@@ -277,6 +277,12 @@
           </section>
         </aside><div class="trace-wrap">
           <div class="conversation-tools">
+          <details id="research-plan" class="research-plan" hidden>
+            <summary><strong>当前计划</strong><span data-plan-current></span><span data-plan-count></span></summary>
+            <p data-plan-stage></p>
+            <ol data-plan-items aria-label="动态研究计划"></ol>
+            <details data-plan-history hidden><summary>历史阶段</summary><div data-plan-archives></div></details>
+          </details>
           <section id="agent-workbench" class="agent-workbench" aria-label="子 Agent 工作台">
             <button class="aw-toggle" type="button" aria-expanded="false" aria-controls="aw-content"><span><b>工作台</b></span><span class="aw-count">0 个实例</span></button>
             <div id="aw-content" class="aw-content" hidden>
@@ -460,9 +466,9 @@
         <div class="dlg-sec">接入</div>
         <label><span>供应商名 *</span><input id="p-name" placeholder="自取，如 ark / deepseek"></label>
         <label><span>协议</span><select id="p-type">
-          <option value="openai_compatible">OpenAI 兼容</option>
-          <option value="anthropic_compatible">Anthropic 兼容</option>
-          <option value="ollama">Ollama 原生（本地）</option>
+          <option value="openai_compatible">OpenAI Chat Completions</option>
+          <option value="responses">OpenAI Responses</option>
+          <option value="anthropic_compatible">Anthropic Messages</option>
         </select></label>
         <label class="wide"><span>API 地址 *</span><input id="p-baseurl" placeholder="https://api.example.com/v1"></label>
         <div class="dlg-sec">计费与额度</div>
@@ -705,17 +711,17 @@
 <script defer src="/static/js/observer.js?v=20261117-usage-only"></script>
 <script defer src="/static/js/deliverables.js?v=20261110-asset-workspace"></script>
 <script defer src="/static/js/tool-parameters.js?v=20261107-en"></script>
-<script defer src="/static/js/stream-text.js?v=20261119-stream-fade"></script>
+<script defer src="/static/js/stream-text.js?v=20261125-reply-stream"></script>
 <script defer src="/static/js/markdown.js?v=20261120-task-title-md"></script>
 <script defer src="/static/js/update-guides.js?v=20261107-en"></script>
-<script defer src="/static/js/updates.js?v=20261107-en"></script>
+<script defer src="/static/js/updates.js?v=20261124-release-check"></script>
 <script defer src="/static/js/files.js?v=20261120-session-repair"></script>
 <script defer src="/static/js/session-files.js?v=20261117-reports"></script>
 <script defer src="/static/js/agent-side-chat.js?v=20261121-console-refinement"></script>
 <script defer src="/static/js/experience.js?v=20261107-en"></script>
 <script defer src="/static/js/projects.js?v=20261119-model-finding-categories"></script>
 <script defer src="/static/js/asset-collection.js?v=20261121-console-refinement"></script>
-<script defer src="/static/js/session-stream.js?v=20261114-types"></script>
+<script defer src="/static/js/session-stream.js?v=20261124-rolling-plan"></script>
 <script defer src="/static/js/session-history.js?v=20261120-session-repair"></script>
 <script defer src="/static/js/topology.js?v=reports-20261111-public-progress"></script>
 <script defer src="/static/js/dual-topology.js?v=20261120-report-icon"></script>
@@ -730,9 +736,10 @@
 <script defer src="/static/js/background-tasks.js?v=20261121-command-archive"></script>
 <script defer src="/static/js/js-intel.js?v=20261121-console-refinement"></script>
 <script defer src="/static/js/session-navigation.js?v=20261120-mode-navigation"></script>
-<script defer src="/static/js/views.js?v=20261121-dashboard-loading"></script>
+<script defer src="/static/js/research-plan.js?v=20261124-adaptive-plan"></script>
+<script defer src="/static/js/views.js?v=20261126-session-menu-dismiss"></script>
 <script defer src="/static/js/provider-accounts.js?v=20261107-en"></script>
-<script defer src="/static/js/models.js?v=20261108-modules"></script>
+<script defer src="/static/js/models.js?v=20261201-api-protocol"></script>
 <script defer src="/static/js/agent-roster.js?v=20261108-modules"></script>
 <script defer src="/static/js/console.js?v=20261121-console-refinement"></script>
 <script defer src="/static/js/composer-commands.js?v=20261120-mode-navigation"></script>

@@ -15,6 +15,7 @@ from spiritscout.agents.master.contracts import (
 from spiritscout.agents.master.coordination import MasterCoordination
 from spiritscout.agents.master.dag import TaskDAG
 from spiritscout.agents.master.interaction import MasterInteraction
+from spiritscout.agents.master.investigation import MasterInvestigation
 from spiritscout.agents.master.planning import MasterPlanning
 from spiritscout.core.ids import new_id
 from spiritscout.core.models import (
@@ -28,7 +29,7 @@ from spiritscout.core.models import (
 __all__ = ["MasterAgent", "MasterContext", "MasterState", "TACTIC_AGENT_MAP"]
 
 
-class MasterAgent(MasterCoordination, MasterInteraction, MasterPlanning):
+class MasterAgent(MasterInvestigation, MasterCoordination, MasterInteraction, MasterPlanning):
     """主 Agent（元规划决策层）。"""
 
     # 常规规划使用最高档；竞赛首轮只装配顺序待发队列，走低强度以尽快开工。
@@ -74,12 +75,7 @@ class MasterAgent(MasterCoordination, MasterInteraction, MasterPlanning):
         return state
 
     async def run(self, authorization: Authorization, target: str) -> dict[str, Any]:
-        """启动多轮闭环迭代，直至模型复盘判定收敛或用户停止。
-
-        分段执行：每段一轮（规划→派发→汇总→复盘），段间状态由外层循环
-        携带——单段步数固定；是否继续只由复盘决策与用户停止决定，不设
-        固定回合顶。
-        """
+        """CTF 与智能体模式持续调查；其他模式沿用分段调度，结束由目标与模型判断。"""
         assert self.ctx.audit is not None
         self.ctx.audit.log("decision.change", self.agent_id, {
             "action": "engagement_start", "target": target, "mode": authorization.mode.value})
@@ -115,7 +111,7 @@ class MasterAgent(MasterCoordination, MasterInteraction, MasterPlanning):
             for node in dag.all_nodes():
                 if node.status in {TaskStatus.PENDING, TaskStatus.DISPATCHED, TaskStatus.RUNNING}:
                     dag.mark(node.node_id, TaskStatus.CANCELLED)
-                    node.meta["cancel_reason"] = "上一轮执行已中断；是否接续由当前用户目标与模型决定"
+                    node.meta["cancel_reason"] = "上次执行已中断；是否接续由当前用户目标与模型决定"
             state.update(dag=dag.to_dict(), round_no=saved["round_no"],
                          round_views=copy.deepcopy(saved["round_views"]), replan_requested=True)
             self.ctx.audit.log("context.master_restored", self.agent_id, {
@@ -124,17 +120,27 @@ class MasterAgent(MasterCoordination, MasterInteraction, MasterPlanning):
         # 用户直达通道：与派发/督导隔离，整场运行期间并行消费用户消息
         # （开工时间戳供对话通道回答「跑了多久」类问题，不依赖主循环）
         self.ctx.extra.setdefault("engagement_started_at", time.time())
+        if authorization.mode == RunMode.COMPETITION:
+            from spiritscout.competition import catalog
+
+            catalog.initialize(self.ctx.blackboard)
+        continuous = authorization.mode in {RunMode.CTF, RunMode.COMPETITION}
+        if continuous:
+            self.ctx.extra['execution_style'] = 'continuous'
         chat_task = (asyncio.create_task(self._user_chat_watch())
-                     if self.ctx.enable_llm_planning else None)
+                     if self.ctx.enable_llm_planning and not continuous else None)
         total_dispatched = 0
         try:
-            while True:
-                final = await self._run_segment(state)
-                total_dispatched += len(final["tasks_dispatched"])
-                if not final["continue_iteration"]:
-                    break
-                # 下一段携带全部累积态势；本轮派发记录不带入（路由摘要按轮取用）
-                state = {**final, "tasks_dispatched": []}
+            if continuous:
+                final = await self._run_investigation(state)
+                total_dispatched = len(final['tasks_dispatched'])
+            else:
+                while True:
+                    final = await self._run_segment(state)
+                    total_dispatched += len(final["tasks_dispatched"])
+                    if not final["continue_iteration"]:
+                        break
+                    state = {**final, "tasks_dispatched": []}
         finally:
             if chat_task is not None:
                 chat_task.cancel()
@@ -149,6 +155,8 @@ class MasterAgent(MasterCoordination, MasterInteraction, MasterPlanning):
             "dag_nodes": self._dag_snapshot(final_dag),
             "round_views": final["round_views"],
             "tasks_dispatched": total_dispatched,
+            **({'execution_style': 'continuous', 'investigation_updates': final.get('investigation_updates', 0)}
+               if continuous else {}),
         }
         self.ctx.audit.log("decision.change", self.agent_id,
                            {"action": "engagement_end", **summary})

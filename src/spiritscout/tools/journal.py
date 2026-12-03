@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
     created_at REAL NOT NULL, updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_invocations_run ON tool_invocations(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_invocations_updates ON tool_invocations(updated_at, invocation_id);
 CREATE INDEX IF NOT EXISTS idx_invocations_unknown ON tool_invocations(updated_at)
 WHERE execution_status='unknown' OR (effect_status='unknown' AND execution_status<>'running');
 CREATE TABLE IF NOT EXISTS tool_provenance (
@@ -57,6 +58,11 @@ CREATE TABLE IF NOT EXISTS approval_records (
 CREATE TABLE IF NOT EXISTS execution_runs (
     run_id TEXT PRIMARY KEY, status TEXT NOT NULL,
     started_at REAL NOT NULL, finished_at REAL
+);
+CREATE TABLE IF NOT EXISTS task_attempts (
+    task_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, run_id TEXT NOT NULL,
+    receipt TEXT NOT NULL, result_ref TEXT NOT NULL DEFAULT '',
+    claimed_at REAL NOT NULL, settled_at REAL
 );
 CREATE TABLE IF NOT EXISTS execution_owner (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), key_digest TEXT NOT NULL
@@ -159,6 +165,8 @@ class ExecutionJournal:
             for field, declaration in _V2_COLUMNS.items():
                 if field not in columns:
                     conn.execute(f"ALTER TABLE tool_invocations ADD COLUMN {field} {declaration}")
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_invocations_task_created '
+                         'ON tool_invocations(task_id,created_at DESC,invocation_id)')
             conn.execute("INSERT OR IGNORE INTO execution_schema_migrations VALUES(2, ?)",
                          (time.time(),))
             # 绑定密钥身份而非绝对工作区路径，整体移动工作区仍可恢复；
@@ -257,6 +265,29 @@ class ExecutionJournal:
                 self._event(conn, row["invocation_id"], status, now)
             conn.execute("INSERT INTO execution_runs VALUES(?,'running',?,NULL)",
                          (self.run_id, now))
+
+    def claim_task(self, task_id: str, attempt_id: str, expected_revision: int | None = None) -> bool:
+        """同一任务只允许一个执行归属；重启也不自动接管或重放副作用。"""
+        with self.blackboard.transaction() as conn:
+            if expected_revision is not None:
+                row = conn.execute("SELECT version FROM bb_records WHERE layer='task_state' AND record_id=?",
+                                   (task_id,)).fetchone()
+                if (row['version'] if row else 0) != expected_revision:
+                    return False
+            changed = conn.execute(
+                "INSERT INTO task_attempts(task_id,attempt_id,run_id,receipt,claimed_at) "
+                "VALUES(?,?,?,'claimed',?) ON CONFLICT(task_id) DO NOTHING",
+                (task_id, attempt_id, self.run_id, time.time())).rowcount
+        return changed == 1
+
+    def settle_task(self, task_id: str, attempt_id: str, result_ref: str) -> None:
+        with self.blackboard.transaction() as conn:
+            changed = conn.execute(
+                "UPDATE task_attempts SET receipt='settled',result_ref=?,settled_at=? "
+                "WHERE task_id=? AND attempt_id=? AND run_id=? AND receipt='claimed'",
+                (result_ref, time.time(), task_id, attempt_id, self.run_id)).rowcount
+            if changed != 1:
+                raise ConfigurationError('执行归属已变化，拒绝旧执行者结算')
 
     def finish_run(self, status: str) -> None:
         # interrupted：局部作答未收齐的中止（与 activate_run 抢占旧运行共用同一状态词汇）
@@ -367,6 +398,61 @@ class ExecutionJournal:
                 "identity_id FROM tool_invocations"
                 " ORDER BY created_at DESC LIMIT ?", (max(1, min(limit, 500)),)).fetchall()
         return [dict(row) for row in rows]
+
+    def recent_for_task(self, task_id: str, limit: int = 8) -> list[dict[str, Any]]:
+        """按任务索引取执行元数据，避免其他分支挤掉慢任务的反馈。"""
+        with self.blackboard.transaction() as conn:
+            rows = conn.execute(
+                'SELECT invocation_id,run_id,tool_name,params_digest,execution_status,'
+                'effect_status,replay_policy,created_at,updated_at,task_id,route_id,agent_id,identity_id '
+                'FROM tool_invocations WHERE task_id=? ORDER BY created_at DESC,invocation_id DESC LIMIT ?',
+                (task_id, max(1, min(limit, 500)))).fetchall()
+        return [dict(row) for row in rows]
+
+    def work_metrics(self) -> dict[str, Any]:
+        """实际工具请求的元数据计量；相同请求不自动解释成无价值实验。"""
+        with self.blackboard.transaction() as conn:
+            rows = conn.execute('SELECT task_id,tool_name,params_digest,identity_id,created_at,updated_at '
+                                'FROM tool_invocations WHERE run_id=? AND execution_status NOT IN '
+                                "('pending','running')", (self.run_id,)).fetchall()
+        seen = set()
+        repeated = 0
+        work = wait = 0.0
+        for row in rows:
+            key = tuple(row[field] for field in ('task_id', 'tool_name', 'params_digest', 'identity_id'))
+            repeated += key in seen
+            seen.add(key)
+            seconds = max(0, row['updated_at'] - row['created_at'])
+            if row['tool_name'] in {'task_wait', 'shell_wait', 'shell_watch'}:
+                wait += seconds
+            else:
+                work += seconds
+        return {'scope': 'execution_run', 'run_id': self.run_id,
+                'completed_requests': len(rows), 'identical_request_ratio': repeated / len(rows) if rows else None,
+                'tool_wall_seconds_sum': round(work, 3), 'background_wait_seconds_sum': round(wait, 3),
+                'notice': '请求往返耗时含排队；后台等待单列。相同请求未必冗余，实际实验价值需独立判读。'}
+
+    def completed_after(self, cursor: tuple[float, str], task_ids: list[str], limit: int = 500) -> list[dict[str, Any]]:
+        """按完成变更游标读取，慢任务的回执不会被其他任务的新建记录挤出窗口。"""
+        if not task_ids:
+            return []
+        placeholders = ','.join('?' for _ in task_ids)
+        with self.blackboard.transaction() as conn:
+            rows = conn.execute(
+                'SELECT invocation_id,tool_name,params_digest,execution_status,updated_at,task_id,identity_id '
+                'FROM tool_invocations WHERE (updated_at,invocation_id)>(?,?) '
+                f'AND task_id IN ({placeholders}) '
+                "AND execution_status IN ('succeeded','failed','cancelled','unknown','denied') "
+                'ORDER BY updated_at,invocation_id LIMIT ?',
+                (*cursor, *task_ids, max(1, min(limit, 500)))).fetchall()
+        return [dict(row) for row in rows]
+
+    def invocation(self, invocation_id: str) -> dict[str, Any] | None:
+        """读取单条执行的归属和状态，不解密参数或结果。"""
+        with self.blackboard.transaction() as conn:
+            row = conn.execute('SELECT invocation_id,task_id,route_id,execution_status FROM tool_invocations '
+                               'WHERE invocation_id=?', (invocation_id,)).fetchone()
+        return dict(row) if row is not None else None
 
 
 def read_execution_page(db_path: Path, *, events: bool = False,

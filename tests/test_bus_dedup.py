@@ -51,3 +51,53 @@ class InProcessDedupDispatchTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailedDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_subscriber_can_retry_without_repeating_successful_peer(self):
+        bus = InProcessBus(rate_limit_per_second=0)
+        await bus.start()
+        self.addAsyncCleanup(bus.stop)
+        attempts, peer = [], []
+
+        async def flaky(event):
+            attempts.append(event.event_id)
+            if len(attempts) == 1:
+                raise RuntimeError('first delivery failed')
+
+        async def healthy(event):
+            peer.append(event.event_id)
+
+        sub = bus.subscribe('task.*', flaky)
+        bus.subscribe('task.*', healthy)
+        event = Event(topic='task.dispatch', event_id='retryable')
+        await bus.publish(event)
+        await asyncio.wait_for(bus._queue.join(), 1)
+        self.assertNotIn(event.event_id, sub.seen_event_ids)
+        self.assertEqual(bus.stats()['failed_deliveries'][0]['event_id'], event.event_id)
+        self.assertEqual(await bus.retry_failed(), 1)
+        await asyncio.wait_for(bus._queue.join(), 1)
+        self.assertEqual(attempts, ['retryable', 'retryable'])
+        self.assertEqual(peer, ['retryable'])
+        self.assertEqual(bus.stats()['handler_errors'], 1)
+        self.assertEqual(bus.stats()['failed_deliveries'], [])
+
+    async def test_failed_payload_buffer_is_bounded_and_exposes_overflow_reference(self):
+        from spiritscout.bus.inprocess import MAX_RETRY_PAYLOAD_BYTES
+
+        bus = InProcessBus(rate_limit_per_second=0)
+        await bus.start()
+        self.addAsyncCleanup(bus.stop)
+
+        async def fail(event):
+            raise RuntimeError('failed')
+
+        bus.subscribe('task.*', fail)
+        await bus.publish(Event(topic='task.dispatch', event_id='large-failure',
+                                payload={'text': 'x' * (MAX_RETRY_PAYLOAD_BYTES + 1)}))
+        await asyncio.wait_for(bus._queue.join(), 2)
+        stats = bus.stats()
+        self.assertEqual(stats['retry_payload_bytes'], 0)
+        self.assertEqual(stats['retry_evicted'], 1)
+        self.assertEqual(stats['last_failure']['event_id'], 'large-failure')
+        self.assertEqual(await bus.retry_failed(), 0)

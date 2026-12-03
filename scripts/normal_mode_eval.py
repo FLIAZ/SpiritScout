@@ -28,6 +28,7 @@ from spiritscout.config import load_model_config, load_system_config
 from spiritscout.config.settings import GatewayConfig
 from spiritscout.core.audit import AuditLogger
 from spiritscout.core.models import RunMode, Task
+from spiritscout.core.runtime_manifest import build_runtime_manifest, manifest_digest
 from spiritscout.ctf.agents import CTFBaseAgent, _fn, _ToolOutcome
 from spiritscout.ctf.evidence_memory import snapshot
 from spiritscout.ctf.flags import FlagManager
@@ -105,11 +106,20 @@ def comparison(runs: list[dict], baseline_arm: str = 'full_history') -> dict:
         quality = bool(candidate) and all(r['correct'] and not r['wrong_completion'] for r in candidate)
         quality = quality and all(r.get('failure_left_open') is True for r in candidate if r.get('publication_failures'))
         old, new = summarize_runs(baseline), summarize_runs(candidate)
-        comparable = bool(baseline and candidate)
+        comparable = bool(baseline and candidate) and all(
+            all(r.get(key) for key in ('manifest_id', 'config_digest', 'model_config_digest', 'goal_digest', 'reset_receipt'))
+            and r.get('reset_confirmed') is True for r in [*baseline, *candidate])
+        def conditions(rows):
+            from collections import Counter
+
+            return Counter((r['model_config_digest'], r['goal_digest'], r['fixture_sha256']) for r in rows)
+
+        comparable = comparable and conditions(baseline) == conditions(candidate)
+        comparable = comparable and len({r['reset_receipt'] for r in [*baseline, *candidate]}) == len(baseline) + len(candidate)
         latency = comparable and new['median_elapsed_seconds'] <= old['median_elapsed_seconds']
         calls = comparable and new['median_model_calls'] <= old['median_model_calls']
         cases.append({'case': case, 'baseline_runs': len(baseline), 'candidate_runs': len(candidate),
-            'enough_samples': enough, 'quality_passed': quality, 'median_not_slower': latency,
+            'enough_samples': enough, 'conditions_verified': comparable, 'quality_passed': quality, 'median_not_slower': latency,
             'median_calls_not_increased': calls,
             'baseline_median_seconds': old['median_elapsed_seconds'], 'candidate_median_seconds': new['median_elapsed_seconds'],
             'baseline_max_seconds': old['max_elapsed_seconds'], 'candidate_max_seconds': new['max_elapsed_seconds'],
@@ -127,6 +137,12 @@ class Trial:
         self.journal = ExecutionJournal(self.bb, root, 'normal-eval')
         self.gateway = ModelGateway(ModelRegistry([model]), GatewayConfig(max_retries=0), self.audit)
         self.gateway.set_session_model(model.key)
+        self.manifest = build_runtime_manifest(SimpleNamespace(gateway=self.gateway.config), [model], mode='ctf')
+        if profile:
+            self.manifest['profile_digest'] = manifest_digest(profile.fingerprints)
+            self.manifest['manifest_id'] = manifest_digest(self.manifest)
+        self.gateway.runtime_manifest_id = self.manifest['manifest_id']
+        self.audit.log('runtime.manifest', 'evaluation', self.manifest)
         bind_usage(self.gateway, root / 'usage.json')
         self.flags = FlagManager(local_only=True, store_path=root / 'flags.json')
         ctx = SimpleNamespace(mode=RunMode.CTF, shared_cache=None, search_enabled=False,
@@ -137,7 +153,7 @@ class Trial:
         self.observe = profile.context.observe if profile else observe
         self.project = profile.context.project if profile else project
         self.task = Task(task_id='eval-task', agent_type=self.agent.agent_type, task_type='ctf_solve',
-                         target='', payload={'challenge': {'id': 'eval-challenge'}})
+                         target='', payload={'challenge': {'id': 'eval-challenge'}, 'mission': case['prompt']})
         self.route = SimpleNamespace(name='eval-route', route_id='eval-route')
         names = {'evidence_memory', 'history_read', 'record_answer', 'finish_challenge'}
         self.tools = [s for s in self.agent.tool_schemas if s['function']['name'] in names] + [
@@ -302,7 +318,12 @@ class Trial:
                 'publication_failures': self.publication_failures, 'failure_left_open': self.failure_left_open,
                 'tool_outcomes': self.tool_outcomes,
                 'lossless_messages': self.max_lossless_messages, 'projection_seconds': self.projection_seconds,
-                'fixture_sha256': self.case['source_sha256']}
+                'fixture_sha256': self.case['source_sha256'],
+                'runtime_manifest': self.manifest, 'manifest_id': self.manifest['manifest_id'],
+                'config_digest': self.manifest['config_digest'],
+                'orchestration_config_digest': self.manifest['orchestration_config_digest'], 'model_config_digest': self.manifest['model_config_digest'],
+                'goal_digest': manifest_digest(self.case['prompt']), 'reset_confirmed': True,
+                'reset_receipt': manifest_digest([str(self.root.resolve()), self.case['source_sha256']])}
             (self.root / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))
             await self.bb.aclose()
         return result

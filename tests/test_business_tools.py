@@ -113,6 +113,15 @@ class BusinessToolTests(unittest.IsolatedAsyncioTestCase):
                          agent_type=AgentType.BUSINESS_CONTEXT, target="https://example.test")
 
     def test_mcp_catalog_exposes_input_schema_and_description(self) -> None:
+        from spiritscout.core.models import RunMode
+
+        for mode in (RunMode.SRC, RunMode.CTF):
+            self.agent.ctx.policy = SimpleNamespace(mode=mode)
+            for deferred in (False, True):
+                with self.subTest(mode=mode, deferred=deferred):
+                    names = [s["function"]["name"] for s in self.agent._tool_schemas(deferred=deferred)]
+                    self.assertEqual(len(names), len(set(names)))
+                    self.assertEqual(names.count("history_lookup"), 1)
         schemas = {s["function"]["name"]: s["function"] for s in self.agent._tool_schemas()}
         nav = schemas["mcp__playwright__browser_navigate"]
         self.assertEqual(nav["parameters"]["required"], ["url"])
@@ -146,7 +155,7 @@ class BusinessToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("asset_intelligence", state)
 
     async def test_missing_required_arguments_are_rejected_before_tool_execution(self) -> None:
-        for name, expected in (("http_probe", "url"), ("asset_memory_lookup", "host"),
+        for name, expected in (("http_probe", "url"), ("asset_memory_lookup", "host"), ("history_lookup", "kind"),
                                ("mcp_call", "name"), ("blackboard_read", "layer"),
                                ("graph_read", "graph"), ("record_endpoint", "url")):
             with self.subTest(name=name):

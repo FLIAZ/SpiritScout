@@ -36,6 +36,28 @@ class BackgroundShellTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.ok, result.error)
         return result.parsed["job_id"]
 
+    async def test_wait_events_keep_parallel_task_and_call_identity(self):
+        async def wait(index):
+            token = current_execution_scope.set(ExecutionScope(task_id=f'task-{index}', route_id=f'route-{index}',
+                agent_id='shared-worker', turn=index, tool_call_id=f'call-{index}'))
+            try:
+                result = await self.jobs.delay(seconds=.01)
+                self.assertTrue(result.ok)
+            finally:
+                current_execution_scope.reset(token)
+        await asyncio.gather(wait(1), wait(2))
+        records = [record for record in self.jobs.audit.records if record['type'] in {'agent.waiting', 'agent.wait_ready'}]
+        self.assertEqual(len(records), 4)
+        for index in (1, 2):
+            scoped = [record for record in records if record['detail']['task_id'] == f'task-{index}']
+            self.assertEqual([record['type'] for record in scoped], ['agent.waiting', 'agent.wait_ready'])
+            self.assertTrue(all(record['actor'] == 'shared-worker' for record in scoped))
+            self.assertEqual(scoped[0]['detail']['wait_id'], scoped[1]['detail']['wait_id'])
+            self.assertEqual(scoped[1]['detail']['tool_call_id'], f'call-{index}')
+            self.assertEqual(scoped[1]['detail']['route_id'], f'route-{index}')
+            self.assertGreaterEqual(scoped[1]['detail']['waited_seconds'], 0)
+        self.assertNotEqual(records[0]['detail']['wait_id'], records[1]['detail']['wait_id'])
+
     async def test_split_output_wakes_without_waiting_for_process_exit(self):
         job = await self.start("printf RE; sleep .1; printf ADY; sleep 10")
         result = await asyncio.wait_for(self.jobs.wait(job, contains="READY"), 5)
@@ -55,10 +77,49 @@ class BackgroundShellTests(unittest.IsolatedAsyncioTestCase):
         ended = await self.jobs.wait(job, contains="never", timeout=5)
         self.assertFalse(ended.parsed["matched"])
         self.assertEqual(ended.parsed["returncode"], 7)
+        self.assertEqual(ended.parsed['status'], 'failed')
         job = await self.start("sleep 10")
         result = await self.jobs.wait(job, contains="READY", timeout=0.02)
         self.assertTrue(result.parsed["wait_timed_out"])
         self.assertEqual(self.jobs.get(job).status, "running")
+
+    async def test_new_task_instruction_interrupts_wait_without_stopping_background_process(self):
+        from spiritscout.agents.ring import RingLedger
+        from spiritscout.core.models import AgentType, Task
+        from spiritscout.ctf.agents import CTFBaseAgent, _ToolOutcome
+
+        agent = object.__new__(CTFBaseAgent)
+        agent.agent_id, agent.agent_type = 'wait-fixture', AgentType.CTF_WEB
+        agent.ctx = SimpleNamespace(ring=RingLedger(), audit=NullAuditLogger())
+        task = Task(task_id='wait-task', task_type='ctf_solve', target='local', agent_type=agent.agent_type)
+        job = await self.start('printf RUNNING; sleep 20')
+        started = asyncio.Event()
+        async def wait_inner(*args):
+            started.set()
+            result = await self.jobs.wait(job, contains='NEVER', timeout=240)
+            return _ToolOutcome(ok=result.ok, text=result.stdout)
+        agent._run_tool_call_inner = wait_inner
+        pending = asyncio.create_task(agent._run_tool_call(task, SimpleNamespace(route_id='r'),
+            {'instruction_state': {}}, {'name': 'shell_wait', 'arguments': {'job_id': job}}))
+        await asyncio.wait_for(started.wait(), 2)
+        agent.ctx.ring.steer('ctf_web', '用户要求停止旧作业', task_id=task.task_id)
+        outcome = await asyncio.wait_for(pending, 2)
+        self.assertTrue(outcome.metadata['wait_interrupted'])
+        self.assertEqual(self.jobs.get(job).status, 'running')
+        self.assertEqual(agent.ctx.ring._instruction_waiters, {})
+        await self.jobs.stop(job)
+        self.assertEqual(self.jobs.get(job).status, 'stopped')
+
+    async def test_redirected_output_does_not_match_stream_and_suggests_correct_source(self):
+        import json
+
+        job = await self.start('printf READY > redirected.log; sleep 20')
+        result = await self.jobs.wait(job, contains='READY', timeout=.1)
+        self.assertFalse(result.parsed['matched'])
+        self.assertTrue(result.parsed['wait_timed_out'])
+        self.assertIn('重定向', json.loads(result.stdout)['observation_hint'])
+        self.assertEqual((self.root / 'sandbox' / 'redirected.log').read_text(), 'READY')
+
 
     async def test_condition_cannot_bypass_manual_pause_or_scope(self):
         job = await self.start("sleep .1; printf READY; sleep 10", scope="a")
@@ -403,3 +464,38 @@ class BackgroundArchiveTests(unittest.TestCase):
             self.assertEqual(client.delete(url + "/one/archive").status_code, 200)
             self.assertEqual(client.get(url + "/one").json()["archive_state"], "cleared")
             self.assertEqual(client.get(url + "/one/download").status_code, 409)
+
+
+class SharedWriteOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    async def test_background_job_keeps_shared_write_gate_after_start_returns(self):
+        from unittest.mock import AsyncMock, patch
+
+        from spiritscout.tools.spec import ToolResult
+
+        with tempfile.TemporaryDirectory() as folder:
+            jobs = ShellJobs(folder, audit=NullAuditLogger())
+            self.addAsyncCleanup(jobs.aclose)
+            registry = ToolRegistry(SimpleNamespace())
+            registry._authorize = AsyncMock(return_value=None)
+            registry.register_builtin('shell_start', jobs.start, SPECS['shell_start'])
+            started, release = asyncio.Event(), asyncio.Event()
+            observed = []
+
+            async def execute(code, **kwargs):
+                observed.append(code)
+                started.set()
+                await release.wait()
+                return ToolResult('sandbox_exec', ok=True)
+
+            with patch('spiritscout.tools.background.sandbox_exec', side_effect=execute):
+                args = {'code': 'first', 'action': 'intrusive_write'}
+                first = await registry.call('shell_start', args, _environment_id='same-target', workspace_scope='one')
+                self.assertTrue(first.ok)
+                await started.wait()
+                second = await registry.call('shell_start', {**args, 'code': 'second'}, _environment_id='same-target', workspace_scope='two')
+                self.assertTrue(second.ok, '第二个作业可登记，实际写入须等待现场所有权')
+                await asyncio.sleep(0)
+                self.assertEqual(observed, ['first'])
+                release.set()
+                await asyncio.gather(*(job.task for job in jobs.jobs.values()))
+                self.assertEqual(observed, ['first', 'second'])

@@ -475,6 +475,16 @@ def intelligence_summary(blackboard: Any) -> dict[str, Any]:
                       "clues": clue_total > len(clue_rows),
                       "vulnerabilities": vuln_total > len(vuln_rows)},
     }
+    imported_states = Counter(
+        str((row['data'].get('attrs') or {}).get('verification_status') or 'unverified')
+        for row in asset_rows if row['data'].get('source_agent') == 'asset-collection')
+    if imported_states:
+        summary['asset_handoff'] = {
+            'source': 'asset_collection', 'states_in_asset_window': dict(sorted(imported_states.items())),
+            'contract': ('已选资产直接进入测试；不重新开展 DNS、端口、TLS、存活或基础指纹核验，'
+                         '不以基础探测为前置。未知/失败保持原状；具体业务、JS、接口和漏洞实验请求可执行，'
+                         '真实连接问题阻塞实验时再定向诊断。'),
+        }
     try:
         from spiritscout.resources.session_secrets import redact_known
 
@@ -788,6 +798,15 @@ def snapshot(*, guard: Any = None, env: dict[str, Any] | None = None,
     if env:
         out["environment"] = env
     if blackboard is not None:
+        from spiritscout.competition import catalog
+
+        catalog_info = catalog.header(blackboard)
+        if catalog_info:
+            out['competition_catalog'] = {**catalog.overview(catalog_info),
+                                          'read': 'competition_catalog(action=read,offset,limit,ids)'}
+        elif catalog.enabled(blackboard):
+            out['competition_catalog'] = {'version': 0, 'total': 0, 'complete': False,
+                'registration': '尚未入库；读到明确题目列表后立即调用 competition_catalog(action=import)，文件落盘不会同步前端。'}
         context = blackboard.read(BlackboardLayer.TARGET_AUTH, "user-context")
         if context:
             out["user_context"] = context
@@ -869,6 +888,11 @@ def snapshot(*, guard: Any = None, env: dict[str, Any] | None = None,
             recent = directory(blackboard, 'exploration', limit=8, recent=True)
             if recent['items']:
                 out['exploration_graph'] = recent
+            from spiritscout.blackboard.research import snapshot as research_snapshot
+
+            models = research_snapshot(blackboard)
+            if models['items']:
+                out['research_models'] = models
     if references and blackboard is not None:
         from spiritscout.blackboard.exchange import project_rules
         return project_rules(blackboard, out)

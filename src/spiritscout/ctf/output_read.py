@@ -39,14 +39,9 @@ try:
         offset = max(offset, position - min(200, length // 4)) if position >= 0 else len(raw)
     offset = min(offset, len(raw))
     size = min(length, len(raw) - offset)
-    while True:
-        result.update(offset=offset, text=raw[offset:offset + size], next_offset=offset + size,
-                      has_more=offset + size < len(raw))
-        encoded = json.dumps(result, ensure_ascii=True)
-        if len(encoded) <= 3400:
-            break
-        size //= 2
-    print(encoded)
+    result.update(offset=offset, text=raw[offset:offset + size], next_offset=offset + size,
+                  has_more=offset + size < len(raw))
+    print(json.dumps(result, ensure_ascii=False))
 except (OSError, ValueError) as error:
     print(json.dumps({'ok': False, 'error': str(error)[:500]}))
 '''
@@ -65,7 +60,9 @@ async def read_output(agent, task, arguments, source):
                           source.get('output_sha256' if part == 'current' else 'previous_output_sha256')], ensure_ascii=False)
     result = await agent.ctx.tools.call('sandbox_exec', {
         'code': 'python3 -I -c ' + shlex.quote(_SCRIPT) + ' ' + shlex.quote(payload),
-        'language': 'shell', 'action': 'analysis', 'timeout': 15, 'log_name': 'history_output'},
+        'language': 'shell', 'action': 'analysis', 'timeout': 15, 'log_name': 'history_output',
+        # 最坏的 JSON 控制字符转义为六字符；页长按原文字数，不能被输出窗口再截断。
+        'max_output_chars': max(20000, arguments.get('length', 2000) * 6 + 2000)},
         **agent._tool_ctx(task))
     if not result.ok or result.returncode:
         return {'ok': False, 'error': '日志回读未完成：' + (result.error or result.stderr)[:500]}

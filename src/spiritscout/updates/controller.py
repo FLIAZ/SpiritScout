@@ -196,16 +196,30 @@ class Updater:
                         raise ValueError("更新信息超过大小限制")
                 return response.status_code, bytes(body), response.headers
 
+    async def _load_changelog(self, release: dict) -> None:
+        """日志是附加信息；读取失败不撤销已验证的发布版本。"""
+        try:
+            _, body, _ = await self._get(
+                f"https://raw.githubusercontent.com/{REPOSITORY}/{release['commit']}/CHANGELOG.md",
+                missing=True,
+            )
+            if body:
+                release['changelog'] = body.decode('utf-8')
+                release['changelog_source'] = 'CHANGELOG.md'
+            release.pop('changelog_warning', None)
+        except (httpx.HTTPError, OSError, ValueError):
+            release['changelog_warning'] = 'CHANGELOG.md 暂时无法读取，当前显示 Release 发布说明'
+
     async def check(self, *, force=False):
         async with self.lock:
             now = time.time()
             checked = self.cache.get("checked_at", 0)
-            wait = 60 if force else 900 if self.cache.get("error") else 21600
-            if now - checked < wait:
+            wait = 900 if self.cache.get("error") else 21600
+            if not force and now - checked < wait:
                 return
             try:
                 headers = {"Accept": "application/vnd.github+json"}
-                if self.cache.get("etag"):
+                if self.cache.get("etag") and self.cache.get("release"):
                     headers["If-None-Match"] = self.cache["etag"]
                 status, body, response_headers = await self._get(
                     f"https://api.github.com/repos/{REPOSITORY}/releases/latest",
@@ -214,6 +228,8 @@ class Updater:
                 )
                 if status == 304:
                     self.cache.update(checked_at=now, error="")
+                    if (self.cache.get('release') or {}).get('changelog_warning'):
+                        await self._load_changelog(self.cache['release'])
                 elif status == 404:
                     self.cache = {"checked_at": now, "error": "", "release": None}
                 else:
@@ -245,10 +261,6 @@ class Updater:
                     ):
                         raise ValueError("不能确定发布提交")
                     commit = obj["sha"]
-                    _, changelog, _ = await self._get(
-                        f"https://raw.githubusercontent.com/{REPOSITORY}/{commit}/CHANGELOG.md",
-                        missing=True,
-                    )
                     self.cache = {
                         "checked_at": now,
                         "etag": response_headers.get("etag", ""),
@@ -259,14 +271,11 @@ class Updater:
                             "published_at": release.get("published_at", ""),
                             "url": f"https://github.com/{REPOSITORY}/releases/tag/{quote(tag, safe='')}",
                             "assets": release.get("assets", []),
-                            "changelog": changelog.decode("utf-8")
-                            if changelog
-                            else release.get("body", ""),
-                            "changelog_source": "CHANGELOG.md"
-                            if changelog
-                            else "Release 发布说明",
+                            "changelog": release.get("body") or "",
+                            "changelog_source": "Release 发布说明",
                         },
                     }
+                    await self._load_changelog(self.cache['release'])
             except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
                 # 失败保留上次成功结果，不能将网络失败误报为“已经最新”。
                 self.cache.update(

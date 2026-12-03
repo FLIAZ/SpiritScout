@@ -16,7 +16,9 @@ export interface Exploration {
 export interface AuditDetail {
   action?: string; mode?: string; agent_id?: string; task_id?: string;
   route_id?: string; route?: string; call_id?: string; turn?: number;
-  kind?: string; text?: string; title?: string; angle?: string; target?: string;
+  kind?: string; text?: string; title?: string; angle?: string; target?: string; public?: boolean;
+  wait_id?: string; tool_call_id?: string; tool?: string; job_id?: string; condition?: string;
+  wake_at?: number; matched?: boolean; timed_out?: boolean; waited_seconds?: number;
   type?: string; cache_scope?: string; response_format?: string;
   user_direction_hints?: string[]; exploration?: Exploration;
   calls?: ToolCall[]; id?: string; name?: string; ok?: boolean;
@@ -53,6 +55,11 @@ export interface TraceStep {
   texts: Map<string,string>; status: TaskStatus; progress: string;
   title?: string; intentKey?: string; exploration?: Exploration;
 }
+export interface TraceWait {
+  key: string; kind: string; route: string; stepKey: string; segmentKey: string;
+  toolCallId?: string; jobId?: string; condition?: string; started?: AuditEvent; ended?: AuditEvent;
+  status: 'waiting' | 'ready' | 'timeout' | 'interrupted' | 'closed';
+}
 export interface TraceSegment {
   key: string; stageKey: string; stepKey: string; route: string; turn: number;
   intent: string; epoch: number; event: AuditEvent;
@@ -75,6 +82,7 @@ export interface TraceTask {
   completedTexts: Set<string>; steps: Map<string,TraceStep>; segments: Map<string,TraceSegment>;
   activeIntents: Map<string,TraceSegment>; activeSteps: Map<string,TraceStep>;
   routeAliases: Map<string,Set<string>>; conclusions: Map<string,string>; modelSteps: Map<string,string>;
+  waits: Map<string,TraceWait>;
   started: boolean; summary: string; updated: string; event: AuditEvent; version: number;
   currentSegmentKey: string; segmentSerial: number; startId: AuditCursor | null; endId: AuditCursor | null;
   singleExecutor?: boolean; directionHints?: string[]; target?: string; endEvent?: AuditEvent;

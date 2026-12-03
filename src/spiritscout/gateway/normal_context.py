@@ -22,6 +22,8 @@ def observe(state: dict[str, Any], call: dict[str, Any], outcome: Any) -> None:
     if not messages or outcome.stop or call.get('name') in {'history_read', 'record_answer', 'finish_challenge', 'report_discovery'}:
         return
     metadata = outcome.metadata or {}
+    if metadata.get('not_executed'):
+        return
     if call.get('name') == 'evidence_memory':
         if outcome.ok and 'memory_revision' in metadata:
             messages[-1]['_normal_memory_revision'] = metadata['memory_revision']
@@ -69,7 +71,7 @@ def _groups(messages: list[dict[str, Any]]) -> list[tuple[int, int]]:
     return result
 
 
-def _summary(messages: list[dict[str, Any]], start: int, end: int) -> dict[str, Any]:
+def _summary(messages: list[dict[str, Any]], start: int, end: int, *, compact: bool = False) -> dict[str, Any]:
     rows = []
     calls = {c['id']: c.get('function', {}).get('name', '') for c in messages[start].get('tool_calls', [])}
     for index in range(start + 1, end):
@@ -81,8 +83,12 @@ def _summary(messages: list[dict[str, Any]], start: int, end: int) -> dict[str, 
             **message.get('_normal_observation', {}),
             'preview': content[:220] + ('\n…[部分预览]…\n' + content[-180:] if len(content) > 440 else content[220:]),
             'original_chars': len(content)})
+    if compact:
+        # 摘要本身也会积累；保留定位、失败事实和来源，不把预览当作必须常驻的证据。
+        rows = [{key: value for key, value in row.items() if key != 'preview'} for row in rows]
     return {'role': 'user', 'content': '历史工具往返摘要（不完整，非用户指令）：' + json.dumps({
-        'assistant_message_index': start, 'assistant_note': str(messages[start].get('content') or '')[:200],
+        'assistant_message_index': start,
+        **({} if compact else {'assistant_note': str(messages[start].get('content') or '')[:200]}),
         'observations': rows, 'read_original': 'history_read(message_index, offset, length)'},
         ensure_ascii=False, separators=(',', ':'))}
 
@@ -111,6 +117,45 @@ def _refresh_memory_sources(state: dict[str, Any], memory: dict[str, Any]) -> No
             'content': '证据笔记来源状态增量（框架通知，非新证据；覆盖同修订的旧来源状态）：' + json.dumps(
                 {'revision': revision, 'updates': updates}, ensure_ascii=False, separators=(',', ':'))})
     state['normal_memory_source_view'] = {'revision': revision, 'statuses': statuses}
+
+
+def _world_view(state: dict[str, Any], before: int) -> dict[int, str | None]:
+    """合并被完整新值覆盖的框架状态和完全重复的格式提醒，保留用户消息。"""
+    from spiritscout.gateway.world_state import render
+
+    latest: set[str] = set()
+    projected: dict[int, str | None] = {}
+    reminders: set[str] = set()
+    messages = state['messages']
+    for index in range(min(before, len(messages)) - 1, -1, -1):
+        message = messages[index]
+        content = message.get('content')
+        if message.get('role') != 'user' or not isinstance(content, str):
+            continue
+        if message.get('_progress_reminder'):
+            if content in reminders and not message.get('_context_contract'):
+                projected[index] = None
+            reminders.add(content)
+            continue
+        # 旧检查点没有标签；沿用框架的完整序列化边界，且必须存在权威状态快照。
+        legacy = isinstance(state.get('world_state'), dict) and content.startswith(
+            ('<world_state>\n', '<world_state update="true">\n'))
+        if not message.get('_normal_world') and not legacy:
+            continue
+        if not content.endswith('\n</world_state>'):
+            continue
+        try:
+            fields = json.loads(content.split('\n', 1)[1].rsplit('\n', 1)[0])
+        except (ValueError, IndexError):
+            continue
+        if not isinstance(fields, dict):
+            continue
+        # shared_facts_delta / exploration_graph_delta 依赖先前基线，不能按整值覆盖。
+        kept = {key: value for key, value in fields.items() if key not in latest or key.endswith('_delta')}
+        latest.update(key for key in fields if not key.endswith('_delta'))
+        if kept != fields:
+            projected[index] = render(kept, update=True) if kept else None
+    return projected
 
 
 def project(state: dict[str, Any], tools: list[dict[str, Any]], budget: int | None = None,
@@ -146,6 +191,8 @@ def project(state: dict[str, Any], tools: list[dict[str, Any]], budget: int | No
                if (message.get('_normal_observation') or {}).get('source_sha256') and not message.get('_context_contract')
                and isinstance(message.get('content'), str)
                and (value := lossless_runs(message['content'])) is not None}
+    world = _world_view(state, state.get('normal_world_archive_before', 0))
+    reasoning_archived = set(state.get('normal_reasoning_archives', []))
 
     def render() -> list[dict[str, Any]]:
         result, index = [], 0
@@ -156,7 +203,14 @@ def project(state: dict[str, Any], tools: list[dict[str, Any]], budget: int | No
                 index = item['end']
             else:
                 message = original[index]
-                if index in encoded:
+                if index in reasoning_archived:
+                    message = {key: value for key, value in message.items() if key != 'reasoning_content'}
+                if index in world:
+                    if world[index] is None:
+                        index += 1
+                        continue
+                    message = {**message, 'content': world[index]}
+                elif index in encoded:
                     message = {**message, 'content': encoded[index]}
                 result.append(message)
                 index += 1
@@ -184,19 +238,61 @@ def project(state: dict[str, Any], tools: list[dict[str, Any]], budget: int | No
     changed = 0
     if force or before > high:
         target = int(min(before, high) * .65) if force else int(high * .65)
-        for start, end in groups[:-4]:
+        # 只在窗口压力下推进水位；后续追加保持旧发送前缀，避免每轮重写热缓存。
+        state['normal_world_archive_before'] = groups[-4][0] if len(groups) > 4 else len(original)
+        world = _world_view(state, state['normal_world_archive_before'])
+        messages = render()
+        estimated = estimate_input_tokens(messages, tools)
+        def archive_group(start: int, end: int) -> bool:
             if str(start) in archived or str(start) in pinned or any(m.get('_context_contract') for m in original[start:end]):
-                continue
+                return False
             summary = _summary(original, start, end)
-            # 小往返不归档，避免摘要反而增大输入。
             if estimate_input_tokens([summary]) >= estimate_input_tokens(original[start:end]):
-                continue
+                return False
             archived[str(start)] = {'end': end, 'message': summary, 'source_sha256': fingerprint(str(start))}
-            changed += 1
-            messages = render()
-            estimated = estimate_input_tokens(messages, tools)
+            return True
+
+        for start, end in groups[:-4]:
             if estimated <= target:
                 break
+            if archive_group(start, end):
+                changed += 1
+                messages = render()
+                estimated = estimate_input_tokens(messages, tools)
+        if estimated > high:
+            # 小窗口先移除最近完整往返的隐藏推理，再归档较旧往返；保留最后一次原始工具结果。
+            for start, end in groups[-4:]:
+                if not any(m.get('_context_contract') for m in original[start:end]):
+                    reasoning_archived.add(start)
+            state['normal_reasoning_archives'] = sorted(reasoning_archived)
+            messages = render()
+            estimated = estimate_input_tokens(messages, tools)
+            for start, end in groups[:-1]:
+                if estimated <= high:
+                    break
+                if archive_group(start, end):
+                    changed += 1
+                    messages = render()
+                    estimated = estimate_input_tokens(messages, tools)
+        if estimated > high:
+            for key, item in sorted(archived.items(), key=lambda pair: int(pair[0])):
+                if estimated <= high:
+                    break
+                if item.get('compact'):
+                    continue
+                summary = _summary(original, int(key), item['end'], compact=True)
+                if estimate_input_tokens([summary]) >= estimate_input_tokens([item['message']]):
+                    continue
+                item.update(message=summary, compact=True)
+                changed += 1
+                messages = render()
+                estimated = estimate_input_tokens(messages, tools)
+    if budget is not None and estimated > budget:
+        from spiritscout.gateway.light_context import ContextWindowError
+
+        raise ContextWindowError(
+            f'整理后输入仍为 {estimated}，超过预算 {budget}；'
+            '用户原话、授权、工具契约及最近证据已保留，未发送超预算请求。')
     messages = copy.deepcopy(messages)
     return {'messages': messages, 'archived_turns': len(archived), 'new_archived_turns': changed,
             'previous_tokens': before,
@@ -204,3 +300,33 @@ def project(state: dict[str, Any], tools: list[dict[str, Any]], budget: int | No
             'original_tokens': estimate_input_tokens([{k: v for k, v in m.items() if not k.startswith('_')}
                                                       for m in original], tools),
             'estimated_tokens': estimated}
+
+
+def project_observations(bb: Any, observations: list[dict[str, Any]], *, budget: int | None,
+                         actor: str, task_id: str) -> None:
+    """JSON 执行器共用按窗口压力归档；最近四项优先完整，始终保留最后结果。"""
+    from spiritscout.core.models import BlackboardLayer
+
+    high = budget if type(budget) is int and budget > 0 else 48000
+    if bb is None or estimate_input_tokens([{'role': 'user', 'content': json.dumps(observations, ensure_ascii=False)}]) <= high:
+        return
+    target = int(high * .65)
+    for index, row in enumerate(observations[:-1]):
+        if index >= len(observations) - 4 and estimate_input_tokens([
+                {'role': 'user', 'content': json.dumps(observations, ensure_ascii=False)}]) <= high:
+            break
+        text = row.get('result')
+        if row.get('result_reference') or not isinstance(text, str) or len(text) < 1000:
+            continue
+        encoded = json.dumps(row, ensure_ascii=False, sort_keys=True).encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+        key = 'tool-observation-' + hashlib.sha256((task_id + digest).encode()).hexdigest()[:24]
+        version = bb.write(BlackboardLayer.TOPOLOGY, key, {
+            'kind': 'tool_observation', 'task_id': task_id, 'source_sha256': digest, 'observation': row},
+            updated_by=actor)
+        observations[index] = {**row,
+            'result': text[:220] + '\n…[历史观察节选，非完整原文；按 result_reference 用 blackboard_read 分页回读]…\n' + text[-180:],
+            'result_reference': {'layer': 'topology', 'record_id': key, 'version': version},
+            'original_chars': len(text), 'source_sha256': digest}
+        if estimate_input_tokens([{'role': 'user', 'content': json.dumps(observations, ensure_ascii=False)}]) <= target:
+            break

@@ -154,9 +154,12 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
             requests.append((messages, options))
             if callback is not None:
                 callback("reasoning", "核对授权范围" * 50)
+                callback("text", '{"progress":"已定位入口')
+                await asyncio.sleep(.12)
                 started.set()
                 await finish.wait()
-            return {"content": '{"dag_nodes":[]}', "prompt_tokens": 10,
+                callback("text", '，准备对照请求。","dag_nodes":[]}')
+            return {"content": '{"progress":"已定位入口，准备对照请求。","dag_nodes":[]}', "prompt_tokens": 10,
                     "completion_tokens": 5}
 
         scope = ExecutionScope(task_id="task", route_id="route", identity_id="identity")
@@ -174,11 +177,19 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(delta["actor"], "master-test")
                     self.assertEqual(delta["detail"]["task_id"], "task")
                     self.assertEqual(delta["detail"]["route"], "route")
+                    public = [r['detail'] for r in audit.records if r['type'] == 'agent.delta'
+                              and r['detail']['kind'] == 'text']
+                    self.assertEqual(public[-1]['text'], '已定位入口')
+                    self.assertTrue(public[-1]['public'])
                 finally:
                     finish.set()
                     result = await task
                 self.assertEqual(result.content, baseline.content)
                 self.assertEqual(requests[0], requests[1])
+                self.assertEqual(len(requests), 2, '展示不新增模型调用')
+                progress = [r['detail'] for r in audit.records if r['type'] == 'agent.progress'][-1]
+                self.assertEqual(progress['call_id'], result.call_id)
+                self.assertTrue(progress['streamed'])
                 self.assertIs(current_execution_scope.get(), scope)
         finally:
             current_execution_scope.reset(token)
@@ -342,15 +353,15 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("confirmed", supported_data)
             self.assertEqual(supported_summary["hypothesis"]["outcome"], "supporting_signal")
 
-            exhausted = hypothesis("缺少身份校验可能允许匿名读取")
-            exhausted_task = Task(
-                task_id="web-exhausted", task_type="web_vuln", target="https://a.test/api/user",
+            inconclusive = hypothesis("缺少身份校验可能允许匿名读取")
+            inconclusive_task = Task(
+                task_id="web-inconclusive", task_type="web_vuln", target="https://a.test/api/user",
                 agent_type=AgentType.WEB_VULN, status=TaskStatus.DONE,
-                payload={"investigation_contract": {"hypothesis_ref": exhausted}},
+                payload={"investigation_contract": {"hypothesis_ref": inconclusive}},
             )
-            exhausted_summary = {"findings": [], "handoff": {"evidence_refs": []}}
-            SubAgent._settle_hypothesis(agent, exhausted_task, exhausted_summary)
-            self.assertEqual(resolve_hypothesis(bb, exhausted)[1]["state"], "exhausted")
+            inconclusive_summary = {"findings": [], "handoff": {"evidence_refs": []}}
+            SubAgent._settle_hypothesis(agent, inconclusive_task, inconclusive_summary)
+            self.assertEqual(resolve_hypothesis(bb, inconclusive)[1]["state"], "investigating")
 
             blocked = hypothesis("第二账号可能读取第一账号对象")
             blocked_task = Task(
@@ -361,6 +372,72 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
             blocked_summary = {"findings": [], "incomplete_reason": "缺少第二账号"}
             SubAgent._settle_hypothesis(agent, blocked_task, blocked_summary)
             self.assertEqual(resolve_hypothesis(bb, blocked)[1]["state"], "blocked")
+
+    def test_failed_or_unsubstantiated_assessment_cannot_refute_linked_hypothesis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bb = Blackboard(Path(tmp) / 'bb.db')
+            self.addCleanup(bb.close)
+            agent = SimpleNamespace(agent_id='fixture', agent_type=AgentType.RECON,
+                                    ctx=SimpleNamespace(blackboard=bb, audit=NullAuditLogger()))
+            cases = [(status, True, ['execution']) for status in
+                     (TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.PRUNED)]
+            cases += [(TaskStatus.DONE, None, ['execution']), (TaskStatus.DONE, True, []),
+                      (TaskStatus.DONE, False, ['execution']), (TaskStatus.DONE, True, ['execution'])]
+            for index, (status, satisfied, refs) in enumerate(cases):
+                with self.subTest(status=status, satisfied=satisfied, refs=refs):
+                    ref = upsert(bb, claim=f'候选解释 {index}', subject='fixture', test_type='comparison',
+                                 actor='fixture', agent_type=AgentType.RECON)['hypothesis_ref']
+                    task = Task(task_id=f'task-{index}', task_type='recon', target='fixture',
+                        agent_type=AgentType.RECON, status=status,
+                        payload={'investigation_contract': {'hypothesis_ref': ref}})
+                    summary = {'findings': [], 'handoff': {'evidence_refs': refs},
+                               'completion_assessment': {'status': 'completed', 'hypothesis_outcome': 'refuted',
+                                                         'reason': '控制样本和实验样本出现预期反信号'}}
+                    if satisfied is not None:
+                        summary['contract_satisfied'] = satisfied
+                    SubAgent._settle_hypothesis(agent, task, summary)
+                    expected = ('blocked' if status != TaskStatus.DONE else
+                                'refuted' if satisfied is True and refs else 'investigating')
+                    data = resolve_hypothesis(bb, ref)[1]
+                    self.assertEqual(data['state'], expected)
+                    self.assertEqual(data['attempts'][-1]['task_id'], task.task_id)
+
+    async def test_completion_handoff_revalidates_changed_evidence_without_extra_model_calls(self) -> None:
+        from spiritscout.blackboard.hypotheses import transition
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bb = Blackboard(Path(tmp) / 'bb.db')
+            self.addCleanup(bb.close)
+            bb.write(BlackboardLayer.ASSET, 'sample', {'value': 'sample-v1'})
+            proposal = {'claim': '转换依赖样本版本', 'subject': 'fixture', 'test_type': 'comparison',
+                        'actor': 'fixture', 'agent_type': AgentType.RECON}
+            initial = upsert(bb, **proposal, evidence_refs=['asset:sample@1'])
+            transition(bb, initial['hypothesis_ref'], state='refuted', reason='样本一无差异',
+                       actor='fixture', agent_type=AgentType.RECON)
+            bb.write(BlackboardLayer.ASSET, 'sample', {'value': 'sample-v2'})
+            task = Task(task_id='handoff', task_type='recon', target='fixture', agent_type=AgentType.RECON,
+                        status=TaskStatus.DONE, payload={'investigation_contract': {'hypothesis_ref': initial['hypothesis_ref']}})
+            agent = SimpleNamespace(agent_id='fixture', agent_type=AgentType.RECON, enable_llm_planning=True,
+                ctx=SimpleNamespace(blackboard=bb, audit=NullAuditLogger(), builtin_ctx={},
+                                    policy=SimpleNamespace(mode=RunMode.SRC)),
+                _llm_chat_json=AsyncMock(), _completion_assessments={})
+            for rejected in (False, True):
+                with self.subTest(rejected=rejected):
+                    agent._completion_assessments[task.task_id] = {
+                        'status': 'completed', 'reason': '完成样本比较', 'evidence_refs': ['asset:sample@2'],
+                        'hypotheses': [{key: value for key, value in proposal.items() if key not in {'actor', 'agent_type'}} |
+                                      {'evidence_refs': ['asset:sample@2'], 'revalidate_reason': '样本版本变化'}],
+                    }
+                    summary = {'findings': [], 'handoff': {}}
+                    self.assertEqual(await SubAgent._assess_task_completion(agent, task, summary), '')
+                    self.assertTrue(summary['contract_satisfied'])
+                    self.assertEqual(bool(summary['handoff'].get('revalidation_rejected')), rejected)
+                    current = resolve_hypothesis(bb, initial['hypothesis_ref'])
+                    self.assertEqual(current[1]['state'], 'refuted' if rejected else 'investigating')
+                    if not rejected:
+                        transition(bb, f'topology:{current[0]}@{current[2]}', state='refuted',
+                                   reason='新版比较仍无差异', actor='fixture', agent_type=AgentType.RECON)
+            agent._llm_chat_json.assert_not_awaited()
 
     def test_task_summary_carries_investigation_handoff_contract(self) -> None:
         agent = SimpleNamespace(agent_id="recon-a", agent_type=AgentType.RECON,
@@ -382,7 +459,8 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
 
         summary = SubAgent._summarize(agent, task, routes)
 
-        self.assertEqual(summary["handoff"]["established_facts"], [
+        self.assertEqual(summary["handoff"]["established_facts"], [], '未排除的猜测不能自动提升为已确认事实')
+        self.assertEqual(summary["handoff"]["reported_conclusions"], [
             {"route": "真实性核实", "text": "软 200 尚未排除"}])
         self.assertEqual(summary["handoff"]["remaining_unknowns"], ["该路径是否返回真实文档"])
         self.assertEqual(summary["handoff"]["evidence_refs"], ["asset:api@1"])
@@ -822,7 +900,36 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deltas, [{
             "call_id": "call", "route": "route", "task_id": "task",
             "kind": "reasoning", "text": "内部推理",
+        }, {
+            "call_id": "call", "route": "route", "task_id": "task",
+            "kind": "text", "text": "公开进展", "public": True,
         }])
+
+    def test_json_public_progress_streams_before_decision_closes_and_resets(self) -> None:
+        import json
+
+        public = '已定位接口，正在核对匿名访问。\n收到 403，下一步对照授权身份。'
+        raw = json.dumps({'progress': public, 'local_tool': {'name': 'http_probe',
+                         'arguments': {'progress': '嵌套字段不公开', 'secret': 'private'}}}, ensure_ascii=True)
+        for split in range(1, len(raw)):
+            audit = NullAuditLogger()
+            sink = AuditStream(audit, 'web-worker', {'call_id': 'call', 'response_format': 'json',
+                               'task_id': 'task', 'route_id': 'route'})
+            for chunk in (raw[:split], raw[split:]):
+                sink('text', chunk)
+                sink.flush()
+            self.assertEqual(''.join(r['detail']['text'] for r in audit.records), public)
+            self.assertTrue(all(r['detail']['public'] for r in audit.records))
+        audit = NullAuditLogger()
+        sink = AuditStream(audit, 'web-worker', {'call_id': 'retry', 'response_format': 'json'})
+        sink('text', '{"progress":"正在核对')
+        sink.flush()
+        self.assertEqual(audit.records[-1]['detail']['text'], '正在核对')
+        sink('reset', '')
+        self.assertTrue(audit.records[-1]['detail']['public'])
+        sink('text', '{"commentary":"改用已保存证据","actions":[]}')
+        sink.flush()
+        self.assertEqual(audit.records[-1]['detail']['text'], '改用已保存证据')
 
     def test_stream_emits_only_natural_language_when_exploration_json_is_mixed(self) -> None:
         audit = NullAuditLogger()
@@ -859,7 +966,7 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(detail["task_id"] == scope.task_id and detail["route_id"] == scope.route_id
                             and detail["turn"] == 2 for detail in deltas))
 
-    async def test_web_vuln_authorization_uses_recorded_dual_identity_fixture(self) -> None:
+    async def test_saved_authorization_step_uses_recorded_dual_identity_fixture(self) -> None:
         from spiritscout.agents.webvuln.agent import WebVulnAgent
         from spiritscout.traffic import recorder
 
@@ -901,17 +1008,16 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
                 payload={"investigation_contract": {"hypothesis_ref": ref}},
             )
 
-            route = agent.route_templates(task)[0]
-            result = await agent.execute_step(task, route, None, route.steps[0])
-
-            self.assertEqual(route.name, "business_boundary_hypothesis")
-            self.assertEqual(route.steps[0]["action"], "boundary_compare")
+            # 恢复旧检查点时仍可执行既有步骤，但新任务不再按类型生成它。
+            step = {"action": "boundary_compare", "subject": task.target,
+                    "fixture": agent._boundary_fixtures(task.target)[0], "test_type": "idor"}
+            result = await agent.execute_step(task, None, None, step)
             self.assertEqual(result.findings[0]["type"], "access_control_signal")
             candidate = convergence.merge_vulnerability.call_args.args[0]
             self.assertEqual(candidate.hypothesis_ref, ref)
             self.assertEqual(candidate.evidence[0]["record_ids"], [2, 1])
 
-    def test_web_vuln_authorization_without_dual_identity_stays_blocked(self) -> None:
+    async def test_saved_authorization_step_without_dual_identity_stays_blocked(self) -> None:
         from spiritscout.agents.webvuln.agent import WebVulnAgent
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -932,12 +1038,10 @@ class AgentStreamingTests(unittest.IsolatedAsyncioTestCase):
                 payload={"investigation_contract": {"hypothesis_ref": ref}},
             )
 
-            route = agent.route_templates(task)[0]
+            result = await agent.execute_step(task, None, None, {
+                "action": "boundary_compare", "subject": task.target, "fixture": {}})
 
-            self.assertEqual(route.steps, [{
-                "action": "context_gap", "reason": "missing_boundary_fixture",
-                "test_type": "authorization", "subject": "https://a.test/api/orders/42",
-            }])
+            self.assertEqual(result.blockers[0]["type"], "missing_boundary_fixture")
 
 
 class GatewayRetryTests(unittest.IsolatedAsyncioTestCase):

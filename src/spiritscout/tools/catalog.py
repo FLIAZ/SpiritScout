@@ -35,12 +35,12 @@ def search_mcp_tools(catalog: Mapping[str, dict[str, Any]], query: str = "", *,
 
 MCP_PROXY_SCHEMAS = [
     {"type": "function", "function": {
-        "name": "mcp_search", "description": "按关键词查询外部 MCP 工具的完整参数说明；浏览器、逆向等能力先搜索再调用。query 为空浏览目录，支持分页和后来就绪的工具。",
+        "name": "mcp_search", "description": "按关键词查询按需工具；浏览器、逆向、资料联网失败时的代理池先搜索再调用。query 为空浏览目录，支持分页和后来就绪的工具。",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string"}, "offset": {"type": "integer"},
             "limit": {"type": "integer", "description": "默认 3，最多 10"}}}}},
     {"type": "function", "function": {
-        "name": "mcp_call", "description": "调用 mcp_search 查到的 MCP 工具，按 inputSchema 填写 arguments；实际操作仍经过原工具权限、审批和审计。",
+        "name": "mcp_call", "description": "调用 mcp_search 查到的工具，按 inputSchema 填写 arguments；实际操作仍经过原工具权限、审批和审计。",
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string"}, "arguments": {"type": "object"}},
             "required": ["name", "arguments"]}}},

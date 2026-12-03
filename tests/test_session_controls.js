@@ -1,7 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict"), fs = require("node:fs"), vm = require("node:vm");
 const source = fs.readFileSync("src/spiritscout/web/static/js/views.js", "utf8");
-const nodes = new Map(), calls = [];
+const nodes = new Map(), calls = [], documentHandlers = new Map();
 function node(id) {
   if (!nodes.has(id)) nodes.set(id, {value:"", textContent:"", innerHTML:"", dataset:{}, disabled:false,
     classList:{toggle() {}}, setAttribute(name,value) {this[name]=value;}, querySelectorAll:()=>[], children:[]});
@@ -11,6 +11,7 @@ const state = {cur:"sess-a", compFiles:[], state:{session:{session_id:"sess-a", 
 const ctx = vm.createContext(require('./helpers/i18n').context({S:state, $:node, TERMINAL:new Set(["completed","stopped","interrupted","failed"]),
   STATUS_CN:{},MODE_CN:{},esc:String,projectName:()=>"未分类",fmtDur:()=>"1 分钟",agentName:String,
   toast() {}, refreshState() {}, startRename() {}, openSession() {},
+  document: {addEventListener(type, handler) { documentHandlers.set(type, handler); }},
   ProjectsPage:{moveSession() {}},SessionStorage:{open() {}}, armDelete() {},
   api:async (url,opts)=>{calls.push({url,opts});return {...state.state.session,paused:url.endsWith("/pause")};},
 }));
@@ -146,11 +147,41 @@ function testWorkspaceNavigation() {
 testWorkspaceNavigation();
 (async()=>{
   ctx.renderSessionHead();
+  const menu = node("#session-more"), inside = {}, outside = {};
+  menu.contains = target => target === inside;
+  menu.open = true;
+  documentHandlers.get("click")({target: inside});
+  assert.equal(menu.open, true, "菜单内点击保留展开状态，不打断操作");
+  ctx.renderSessionHead();
+  assert.match(node("#s-ops").innerHTML, /id="session-more" open/, "轮询刷新保留展开状态");
+  documentHandlers.get("click")({target: outside});
+  assert.equal(menu.open, false, "点击其他区域自动关闭菜单");
+  ctx.renderSessionHead();
+  assert.doesNotMatch(node("#s-ops").innerHTML, /id="session-more" open/, "刷新不重新打开已关闭菜单");
+  nodes.delete("#session-more");
+  const replacement = node("#session-more");
+  replacement.open = true;
+  replacement.contains = () => false;
+  documentHandlers.get("click")({target: outside});
+  assert.equal(replacement.open, false, "菜单节点替换后仍可点击外部关闭");
   assert.equal(node("#comp-send").dataset.action,"pause");
   assert.match(node("#comp-send").innerHTML,/<rect/);
   assert.equal(node("#comp-send")["aria-label"],"暂停任务");
   assert.doesNotMatch(node("#s-ops").innerHTML,/id="op-pause"/,"页头不重复展示任务控制按钮");
   assert.match(node("#s-ops").innerHTML,/更多操作/);
+  const originalTitle = state.state.session.title;
+  for (const [title, filename] of [
+    ["Expression", "Expression.md"],
+    ["重命名后的会话", "重命名后的会话.md"],
+    ['  报告/测试:"示例"?  ', "报告_测试__示例__.md"],
+    ["Expression.md", "Expression.md"],
+    ["", "sess-a.md"],
+  ]) {
+    state.state.session.title = title;
+    ctx.renderSessionHead();
+    assert.ok(node("#s-ops").innerHTML.includes(`download="${filename}"`), "报告下载使用当前会话标题并处理无效文件名字符");
+  }
+  state.state.session.title = originalTitle;
   for (const mode of ["ctf", "src", "competition"]) {
     state.state.session.mode=mode;
     ctx.renderSessionHead();
@@ -234,3 +265,43 @@ function testUserAnswerRendering() {
   }
 }
 testUserAnswerRendering();
+
+function testMentorTraceRendering() {
+  const renderSource=source.slice(source.indexOf('function tracePush('),source.indexOf('const traceBox = $("#trace-box");'));
+  const rows=[];
+  const renderCtx=vm.createContext(require('./helpers/i18n').context({S:{state:{session:{}}},
+    traceRenderTarget:null,$:()=>({}),esc:String,agentName:String,mdRender:String,
+    traceAppend(event,html,cls){rows.push({html,cls});return {dataset:{}};}}));
+  vm.runInContext(renderSource,renderCtx);
+  for (const event of [
+    {type:'agent.guidance_requested',actor:'ctf_web',detail:{question:'哪个前提尚未验证？'}},
+    {type:'master.guidance_answered',actor:'master',detail:{hint:'先区分缓存与服务器响应。'}},
+    {type:'master.guidance_answered',actor:'master',detail:{error:'求助已取消，保留现场。'}},
+  ]) renderCtx.tracePush(event,{observe:false});
+  assert.equal(rows.length,3);
+  assert.match(rows[0].html,/向灵枢求助.*哪个前提尚未验证/s);
+  assert.match(rows[1].html,/参考提示.*先区分缓存/s);
+  assert.match(rows[2].html,/本次求助已结束.*求助已取消/s);
+}
+testMentorTraceRendering();
+
+function testCTFInvestigationChips() {
+  const output = {innerHTML:""};
+  const current = {session:{mode:"ctf",status:"running",phase:"executing"},vulns:{by_status:{}},
+    decision_rounds:27,tasks:[{status:"running"},{status:"done"},{status:"pending"}]};
+  const chips = vm.createContext(require('./helpers/i18n').context({S:{state:current},$:()=>output,
+    TERMINAL:new Set(["completed","stopped"])}));
+  vm.runInContext(source.slice(source.indexOf("function flagChipValue"),source.indexOf("/* ================= 拓扑画布")),chips);
+  chips.renderChips();
+  assert.match(output.innerHTML,/<b>2<\/b>在途任务/);
+  assert.equal(output.innerHTML.includes("主控轮次"),false);
+  current.session.mode="src";
+  chips.renderChips();
+  assert.match(output.innerHTML,/<b>27<\/b>主控轮次/);
+  current.session.mode="competition";
+  current.execution_style="continuous";
+  chips.renderChips();
+  assert.match(output.innerHTML,/<b>2<\/b>在途任务/);
+  assert.equal(output.innerHTML.includes("主控轮次"),false);
+}
+testCTFInvestigationChips();

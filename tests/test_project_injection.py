@@ -84,7 +84,13 @@ class RuntimeProjectMemoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("old-other.test", json.dumps(world))
 
                 allowed = infra.policy.guard.scope.model_dump()
-                history = await infra.tools.call("history_lookup", {"kind": "assets"}, **infra.builtin_ctx)
+                from spiritscout.gateway.world_state import record_user_statement
+
+                blocked = await infra.tools.call("history_lookup", {"kind": "assets"}, **infra.builtin_ctx)
+                self.assertFalse(blocked.ok)
+                record_user_statement(infra.blackboard, {'statement_id': 'ask-history', 'text': '参考 project-session 的资产'})
+                history = await infra.tools.call("history_lookup", {"kind": "assets", 'history_sources': [{
+                    'source_session_id': 'project-session', 'statement_ref': 'ask-history', 'purpose': '核对历史资产'}]}, **infra.builtin_ctx)
                 self.assertTrue(history.ok, history.error)
                 archive = json.loads(history.stdout)
                 self.assertEqual({item["value"] for item in archive["items"]},
@@ -129,6 +135,31 @@ class RuntimeProjectMemoryTests(unittest.IsolatedAsyncioTestCase):
                 await infra.close()
 
 
+class HistorySourceIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lookup_is_bound_to_current_user_message_and_selected_session(self):
+        from spiritscout.gateway.world_state import record_user_statement
+        from spiritscout.tools.history import history_lookup
+
+        with tempfile.TemporaryDirectory() as folder:
+            bb = Blackboard(Path(folder) / 'bb.db')
+            self.addCleanup(bb.close)
+            store = ResourceStore(Path(folder) / 'resources')
+            for session, value in [('one', 'https://same.test'), ('two', 'https://same.test'), ('two', 'https://other.test')]:
+                store.observe({'asset_type': 'app', 'value': value}, f'{session}:asset:{value}@1')
+            params = {'source_session_id': 'one', 'statement_ref': 'user-message', 'purpose': '核对旧观察'}
+            kwargs = dict(resources=store, workspace_root=folder, _history_blackboard=bb, _history_require_sources=True)
+            denied = await history_lookup('assets', query='test', history_sources=[params], **kwargs)
+            self.assertFalse(denied.ok)
+            record_user_statement(bb, {'statement_id': 'user-message', 'text': '参考 one 的原始观察'})
+            allowed = await history_lookup('assets', query='test', history_sources=[params], **kwargs)
+            self.assertTrue(allowed.ok, allowed.error)
+            result = json.loads(allowed.stdout)
+            self.assertEqual(len(result['items']), 1)
+            self.assertTrue(result['items'][0]['source'].startswith('one:'))
+            self.assertEqual(result['assessment'], 'historical_claim')
+            self.assertFalse(result['verified_current_session'])
+
+
 class HistoryLookupTests(unittest.IsolatedAsyncioTestCase):
     async def test_master_can_request_history_without_automatic_loading_and_keeps_prefix(self):
         from unittest.mock import AsyncMock
@@ -148,8 +179,14 @@ class HistoryLookupTests(unittest.IsolatedAsyncioTestCase):
             store.set_session_project("current", project["project_id"])
             store.observe({"asset_type": "domain", "value": "old-only.test"}, "current:asset:old@1")
 
+            from spiritscout.gateway.world_state import record_user_statement
+
+            record_user_statement(bb, {'statement_id': 'explicit-request', 'text': '核对 current 的历史原始观察'})
+            sources = [{'source_session_id': 'current', 'statement_ref': 'explicit-request', 'purpose': '读取旧观察'}]
+
             async def lookup(arguments):
-                result = await history_lookup(**arguments, resources=store, workspace_root="/sessions/current")
+                result = await history_lookup(**arguments, resources=store, workspace_root="/sessions/current",
+                                              _history_blackboard=bb, _history_require_sources=True)
                 return {"ok": result.ok, "result": result.stdout}
 
             callback = AsyncMock(side_effect=lookup)
@@ -163,7 +200,7 @@ class HistoryLookupTests(unittest.IsolatedAsyncioTestCase):
                 if gateway.chat.await_count == 1:
                     callback.assert_not_awaited()
                     self.assertNotIn("old-only.test", str(messages))
-                    content = {"skill_requests": [{"name": "history_lookup", "arguments": {"kind": "assets"}}]}
+                    content = {"skill_requests": [{"name": "history_lookup", "arguments": {"kind": "assets", "history_sources": sources}}]}
                 else:
                     self.assertIn("old-only.test", str(messages))
                     content = {"dag_nodes": [], "analysis": "历史只作为后续核验线索"}
@@ -173,7 +210,7 @@ class HistoryLookupTests(unittest.IsolatedAsyncioTestCase):
             gateway.chat.side_effect = reply
             await chat_decision(gateway, decision_messages(master._system_prompt(), {"target": "current.test"}),
                                 memory=decision_memory(master, "history-test"), actor="master", response_format="json")
-            callback.assert_awaited_once_with({"kind": "assets"})
+            callback.assert_awaited_once_with({"kind": "assets", "history_sources": sources})
             first, second = [call.args[0] for call in gateway.chat.await_args_list]
             self.assertEqual(second[:len(first)], first)
             self.assertFalse(master.ctx.policy.guard.is_allowed("old-only.test"))
@@ -197,30 +234,44 @@ class HistoryLookupTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(items[0]["verified_current_session"])
             self.assertEqual(store.assets()["total"], 2)
 
-    async def test_experience_lookup_pages_candidates_without_promoting_them(self):
+    async def test_experience_lookup_pages_only_sourced_records_and_blocks_excluded_ids(self):
+        from test_experience import supported_observation
+
         from spiritscout.knowledge.experience import ExperienceStore
         from spiritscout.tools.history import history_lookup
 
         with tempfile.TemporaryDirectory() as tmp:
-            store = ExperienceStore(Path(tmp) / "experience.db")
+            workspace = Path(tmp) / 'sessions' / 'sess-current'
+            source_path = workspace.parent / 'sess-source'
+            workspace.mkdir(parents=True)
+            source_bb = Blackboard(source_path / 'bb.db')
+            supported_observation(source_bb)
+            source_bb.close()
+            store = ExperienceStore(Path(tmp) / 'experience.db')
             try:
                 for index in range(10):
-                    store.add(f"登录历史观察 {index}", source_session="old-session")
-                store.add("不相关的二进制观察")
-                first = await history_lookup("experience", query="登录", experience=store)
-                second = await history_lookup("experience", query="登录", offset=8, experience=store)
-                self.assertTrue(first.ok and second.ok)
+                    store.add(f'登录历史观察 {index}', tags=['登录'], source_session='sess-source', sources=[{
+                        'ref': 'topology:observation@1', 'source_session': 'sess-source', 'evidence_state': 'supported'}])
+                store.add('登录的无依据结论', tags=['登录'])
+                drop = store.add('登录的错误推广', tags=['登录'], source_session='sess-source', sources=[{
+                    'ref': 'topology:observation@1', 'source_session': 'sess-source', 'evidence_state': 'supported'}])
+                store.exclude(drop, '错误推广')
+                first = await history_lookup('experience', query='登录', experience=store, workspace_root=str(workspace))
+                second = await history_lookup('experience', query='登录', offset=8, experience=store, workspace_root=str(workspace))
                 one, two = json.loads(first.stdout), json.loads(second.stdout)
-                self.assertEqual((len(one["items"]), len(two["items"])), (8, 2))
-                self.assertTrue(one["has_more"])
-                self.assertFalse(two["has_more"])
-                self.assertEqual(len({item["insight_id"] for item in one["items"] + two["items"]}), 10)
-                self.assertTrue(all(item["quality_status"] == "candidate" and item["ts"]
-                                    and item["source_session"] == "old-session" for item in one["items"]))
+                self.assertEqual((len(one['items']), len(two['items'])), (8, 2))
+                self.assertTrue(one['has_more'])
+                self.assertFalse(two['has_more'])
+                self.assertEqual(len({item['insight_id'] for item in one['items'] + two['items']}), 10)
+                blocked = await history_lookup('experience', query=drop, experience=store, workspace_root=str(workspace))
+                self.assertEqual(json.loads(blocked.stdout)['items'], [])
+                (source_path / 'bb.db').unlink()
+                stale = await history_lookup('experience', query='登录', experience=store, workspace_root=str(workspace))
+                self.assertEqual(json.loads(stale.stdout)['items'], [])
             finally:
                 store.close()
-            failed = await history_lookup("experience", query="登录", experience=store)
-            self.assertFalse(failed.ok, "数据库错误不能伪装成空档案")
+            failed = await history_lookup('experience', query='登录', experience=store, workspace_root=str(workspace))
+            self.assertFalse(failed.ok, '数据库错误不能伪装成空档案')
 
 
 class CTFProjectMemorySeedTests(unittest.TestCase):
@@ -239,6 +290,24 @@ class CTFProjectMemorySeedTests(unittest.TestCase):
         agent._peer_flags = lambda task, state: []
         agent._solver_system_prompt = lambda: "system"
         return agent
+
+    def test_legacy_history_and_experience_are_not_reseeded_for_same_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bb = Blackboard(Path(folder) / 'bb.db')
+            self.addCleanup(bb.close)
+            bb.write(BlackboardLayer.TOPOLOGY, 'historical-assets', {'items': ['archived-poison']})
+            bb.write(BlackboardLayer.TOPOLOGY, 'project-memory', {'description': '用户维护的项目说明',
+                     'assets': ['archived-poison'], 'findings': ['old-finding']})
+            agent = self._agent(bb)
+            task = Task(task_id='new-task', task_type='ctf_solve', target='http://challenge.test/',
+                agent_type=AgentType.CTF_WEB, payload={'recent_experience': ['prior-answer-poison']})
+            plan = RoutePlan(name='solve', strategy='')
+            state = {'seed': []}
+            agent._seed_messages(task, plan, plan, state)
+            content = json.dumps(state['messages'], ensure_ascii=False)
+            for poison in ('archived-poison', 'old-finding', 'prior-answer-poison'):
+                self.assertNotIn(poison, content)
+            self.assertIsNotNone(bb.read(BlackboardLayer.TOPOLOGY, 'historical-assets'))
 
     def test_long_task_rules_survive_seed_observation_budget(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -283,7 +352,7 @@ class CTFProjectMemorySeedTests(unittest.TestCase):
                 blackboard.close()
             self.assertIn("<world_state>", content)
             self.assertIn("challenge.test", content)
-            self.assertIn("## 所属项目的历史记忆", content)
+            self.assertNotIn("## 所属项目的历史记忆", content)
             # 说明作为规则无损落黑板，上下文仅带引用
             self.assertIn("project_rules", content)
             self.assertNotIn("长" * 8000, content)

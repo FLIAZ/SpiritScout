@@ -28,6 +28,7 @@ def save_task_report(workspace: Path, task: Task, routes: list[RouteState],
     parts.extend(['## 交接摘要'])
     for heading, key in (
             ('已确认事实', 'established_facts'),
+            ('执行者结论（需结合来源核对）', 'reported_conclusions'),
             ('已解决未知', 'resolved_unknowns'),
             ('剩余未知', 'remaining_unknowns'),
             ('阻塞点', 'blockers'),

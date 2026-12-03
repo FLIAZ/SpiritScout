@@ -217,9 +217,8 @@ def _http_observation(desc: str, res: Any, url: str,
         # 新 HTTP 通道已保存正文：短源码原样返回，长源码只预览，禁用二次有损摘要。
         obs.update({key: parsed.get(key) for key in
                     ("body_ref", "body_path", "body_chars", "download_complete", "preview_truncated", "response_is_partial", "text_decode_lossy")})
-        obs["preview_truncated"] = bool(parsed.get("preview_truncated")) or len(body) > 3500
-        obs["excerpt"] = (body if len(body) <= 3500 else
-                          body[:2600] + "\n...[展示省略，非完整源码]...\n" + body[-850:])
+        obs["preview_truncated"] = bool(parsed.get("preview_truncated"))
+        obs["excerpt"] = body
     else:
         obs["excerpt"] = ((None if scripty else _html_digest(body))
                           or _text_digest(body, ctype)

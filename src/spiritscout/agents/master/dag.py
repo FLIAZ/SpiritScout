@@ -14,11 +14,12 @@ from spiritscout.core.models import DAGNode, TaskStatus
 class PlanUpsertResult:
     """落图回执：created=真正新建的节点；skipped=被跳过的规划节点与原因。
 
-    跳过/拒绝必须携带原因回执给规划方——静默吞掉会让模型误以为节点
+    updated 为沿用原 ID 修订的节点。跳过/拒绝必须携带原因回执给规划方——静默吞掉会让模型误以为节点
     「在途」而空等（2026-10-16 会话复盘：40+ 轮调度空转根因之一）。
     """
     created: list[DAGNode] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)
+    updated: list[str] = field(default_factory=list)
 
 
 def _challenge_key(meta: dict | None) -> str:
@@ -56,8 +57,9 @@ class TaskDAG:
         self._nodes[node.node_id] = node
         return node
 
-    def upsert_from_plan(self, plan_nodes: list[dict], round_no: int) -> PlanUpsertResult:
-        """在副本中校验整批变更，成功后才原子应用节点和重绑定的依赖。"""
+    def upsert_from_plan(self, plan_nodes: list[dict], round_no: int,
+                         *, updates: list[dict] | None = None) -> PlanUpsertResult:
+        """在副本中校验整批变更，成功后才原子应用计划修订、新节点与依赖。"""
         # target 是单目标字段，格式错误应回传规划器，不能当主机发往网络。
         for spec in plan_nodes:
             meta = spec.get("meta") if isinstance(spec.get("meta"), dict) else {}
@@ -77,14 +79,22 @@ class TaskDAG:
                         f"规划错误：节点「{spec.get('tactic', '')}」的 target 必须是单个目标，"
                         "不能包含地址列表或未编码空白；多个目标请拆成独立节点")
         staged = TaskDAG.from_dict(self.to_dict())
+        from spiritscout.agents.master.research_plan import revise
+
+        updated = revise(staged, [] if updates is None else updates)
         created, skipped = staged._upsert_from_plan(plan_nodes, round_no)
         for nid, node in staged._nodes.items():
             if nid in self._nodes:
                 self._nodes[nid].depends_on = list(node.depends_on)
+                if self._nodes[nid].meta != node.meta:
+                    self._nodes[nid].meta = node.meta
+                if nid in updated:
+                    self._nodes[nid].title = node.title
+                    self._nodes[nid].status = node.status
             else:
                 self._nodes[nid] = node
         return PlanUpsertResult(
-            created=[self._nodes[n.node_id] for n in created], skipped=skipped)
+            created=[self._nodes[n.node_id] for n in created], skipped=skipped, updated=updated)
 
     def _upsert_from_plan(
         self, plan_nodes: list[dict], round_no: int,
@@ -98,13 +108,37 @@ class TaskDAG:
         不静默丢边）；绑定规则见 _pick_dependency；建完校验环/自依赖，
         校验失败整体回滚本次新建。同一战术被跳过的节点带原因进回执。
         """
+        from spiritscout.agents.master.research_plan import (
+            contract_basis,
+            contract_fields,
+            dependency_basis,
+        )
+
         created: list[DAGNode] = []
         skipped: list[dict[str, str]] = []
         pairs: list[tuple[dict, DAGNode]] = []
+        work_index: dict[tuple, DAGNode] | None = None
+
+        def work_key(other_meta: dict) -> tuple | None:
+            other = other_meta.get('investigation_contract') or {}
+            if not isinstance(other, dict) or any(
+                    not isinstance(other.get(key, []), list) or any(not isinstance(item, str) for item in other.get(key, []))
+                    for key in ('remaining_unknowns', 'evidence_refs', 'capability_refs')):
+                return None
+            if (not isinstance(other_meta.get('target', ''), str)
+                    or any(not isinstance(other.get(key, ''), str) for key in ('next_minimal_experiment', 'conditions'))):
+                return None
+            return (_challenge_key(other_meta), other_meta.get('target', ''),
+                    tuple(sorted(other.get('remaining_unknowns', []))),
+                    other.get('next_minimal_experiment'), other.get('conditions', ''),
+                    tuple(sorted(other.get('evidence_refs', []))), tuple(sorted(other.get('capability_refs', []))))
         # 第一遍：建节点（依赖先置空）；去重键为「战术×赛题」——
         # 多道题并行时同战术节点各题独立落图，不互相静默吞并。
         for spec in plan_nodes:
             tactic = str(spec.get("tactic", "CUSTOM"))
+            if 'independent_verification' in spec and (
+                    not isinstance(spec['independent_verification'], str) or not spec['independent_verification'].strip()):
+                raise SpiritScoutError('独立复核须说明具体目的')
             ckey = _challenge_key(spec.get("meta"))
             existing = [n for n in self.find_by_tactic(tactic)
                         if _challenge_key(n.meta) == ckey]
@@ -123,6 +157,10 @@ class TaskDAG:
                 })
                 continue
             meta = dict(spec["meta"]) if isinstance(spec.get("meta"), dict) else {}
+            if 'priority' in spec:
+                if type(spec['priority']) is not int or not 0 <= spec['priority'] <= 100:
+                    raise SpiritScoutError('priority 须为 0–100 的整数')
+                meta['plan_priority'] = spec['priority']
             if isinstance(spec.get("continue_from"), dict):
                 meta["continue_from"] = dict(spec["continue_from"])
             investigation_contract = {
@@ -173,17 +211,43 @@ class TaskDAG:
                     }
             if investigation_contract:
                 meta["investigation_contract"] = investigation_contract
+            additions = contract_fields({key: spec[key] for key in (
+                'success_criteria', 'conditions', 'required_capabilities', 'capability_refs') if key in spec})
+            if additions:
+                meta['investigation_contract'] = {**meta.get('investigation_contract', {}), **additions}
             # 规划节点可指定本节点的测试目标（多域 SRC 按域拆节点）；
             # 留空则派发时沿用会话目标。
             target = str(spec.get("target") or "").strip()
             if target:
                 meta.setdefault("target", target)
+            contract = meta.get('investigation_contract') or {}
+            if (contract.get('remaining_unknowns') and contract.get('next_minimal_experiment')
+                    and not spec.get('independent_verification')):
+                if work_index is None:
+                    work_index = {}
+                    for candidate in self._nodes.values():
+                        if candidate.status in {TaskStatus.PENDING, TaskStatus.DISPATCHED, TaskStatus.RUNNING}:
+                            key = work_key(candidate.meta)
+                            if key is not None:
+                                work_index.setdefault(key, candidate)
+                duplicate = work_index.get(work_key(meta))
+                if duplicate:
+                    skipped.append({'tactic': tactic, 'title': str(spec.get('title', tactic)),
+                                    'existing_node_id': duplicate.node_id,
+                                    'reason': '相同未知、实验、条件与依据已有在途计划；独立复核请明确说明目的'})
+                    continue
+            if isinstance(spec.get('independent_verification'), str) and spec['independent_verification'].strip():
+                meta['independent_verification'] = spec['independent_verification'].strip()
             node = self.add_node(
                 tactic, str(spec.get("title", tactic)),
                 technique=spec.get("technique"), depends_on=[],
                 round_created=round_no, meta=meta,
             )
             created.append(node)
+            if work_index is not None:
+                key = work_key(node.meta)
+                if key is not None:
+                    work_index.setdefault(key, node)
             pairs.append((spec, node))
         if not pairs:
             return created, skipped
@@ -213,8 +277,15 @@ class TaskDAG:
                     if (dep and replacement and dep.status in {
                         TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.PRUNED,
                     }):
+                        baseline = node.meta.get('dependency_basis', {})
+                        if (baseline.get(dep_id) == contract_basis(dep)
+                                and contract_basis(dep) == contract_basis(replacement)):
+                            baseline[replacement.node_id] = baseline.pop(dep_id)
                         node.depends_on[index] = replacement.node_id
             self._ensure_acyclic(self.all_nodes())
+            for _, node in pairs:
+                if node.depends_on:
+                    node.meta['dependency_basis'] = dependency_basis(self, node)
         except SpiritScoutError:
             for _, node in pairs:                # 整体回滚：坏计划不落半个节点
                 self._nodes.pop(node.node_id, None)
@@ -276,9 +347,13 @@ class TaskDAG:
 
     def ready_nodes(self) -> list[DAGNode]:
         """依赖全部完成且自身待执行的节点（任务下发依据）。"""
+        from spiritscout.agents.master.research_plan import needs_review
+
         ready = []
         for node in self._nodes.values():
             if node.status != TaskStatus.PENDING:
+                continue
+            if needs_review(node):
                 continue
             if all(
                 (dep := self._nodes.get(d)) is not None and dep.status == TaskStatus.DONE
@@ -286,6 +361,8 @@ class TaskDAG:
             ):
                 ready.append(node)
         def opportunity_score(node: DAGNode) -> int:
+            if 'plan_priority' in node.meta:
+                return int(node.meta['plan_priority'])
             contract = node.meta.get("investigation_contract") \
                 if isinstance(node.meta, dict) else {}
             try:

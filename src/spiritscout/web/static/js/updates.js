@@ -2,6 +2,7 @@
 /* 版本提醒保持安静；只有用户打开详情时才展示网络与安装限制。 */
 const AppUpdates = (() => {
   let state = null, loading = false, applying = false, requested = false, timer = null;
+  let changelogText = null;
   const phases = new Set(["preparing", "backup", "switching", "restarting"]);
   const dlg = () => $("#update-dlg");
   function render() {
@@ -30,11 +31,15 @@ const AppUpdates = (() => {
     const log = $("#update-changelog");
     const text = state.release?.changelog || I18n.t("发布更新后，这里会展示对应版本的更新日志。");
     const logKey = (state.release?.commit || "none") + (typeof state.release?.changelog === "string" ? "-full" : "-summary");
-    if (log.dataset.commit !== logKey) {
+    if (log.dataset.commit !== logKey || changelogText !== text) {
       log.innerHTML = mdRender(text);
       log.dataset.commit = logKey;
+      changelogText = text;
     }
-    $("#update-log-source").textContent = state.release ? `${state.release.tag} · ${state.release.changelog_source}` : I18n.t("更新日志");
+    $("#update-log-source").textContent = state.release
+      ? [state.release.tag, I18n.t(state.release.changelog_source),
+          state.release.changelog_warning ? I18n.t(state.release.changelog_warning) : ''].filter(Boolean).join(' · ')
+      : I18n.t("更新日志");
     const details = $("#update-manual");
     details.hidden = !["container", "system_package", "appimage"].includes(state.installation.kind);
     details.textContent = state.installation.kind === "container"

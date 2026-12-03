@@ -14,6 +14,8 @@ Assign tasks in your browser, let agents collaborate, and inspect their progress
 
 </div>
 
+> **Maintenance status**: The author stopped maintaining SpiritScout v1 on **December 3, 2026**, and moved development to v2. Version 2 is closed source and is not currently available to the public. It may be made public someday; no date or commitment has been set.
+
 > For authorized targets and competitions. See the scope, approval, and usage notes below and the [security policy (中文)](SECURITY.md).
 
 ## Interface preview

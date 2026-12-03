@@ -19,6 +19,40 @@ class ExplorationGraphTests(unittest.TestCase):
         self.addCleanup(self.bb.close)
         self.bb.write(BlackboardLayer.ASSET, 'login', {'asset_type': 'url', 'value': 'https://fixture.test/login'})
 
+    def test_goal_mechanism_is_versioned_shared_and_checks_basis_without_promoting_claims(self):
+        from spiritscout.blackboard.research import snapshot as research_snapshot
+
+        model = {'objective': '确定归档结果的来源', 'controlled_inputs': ['作业描述'],
+                 'privileged_subjects': ['归档服务'], 'transformations': ['格式转换'],
+                 'trust_boundaries': ['提交者到处理者'], 'remaining_unknowns': ['哪个转换已完成'],
+                 'capability_refs': ['asset:login@1']}
+        goal = self.create(node_type='goal', text=model['objective'], mechanism=model)
+        for i in range(12):
+            self.create(node_type='attempt', text=f'中性观察{i}')
+        self.assertEqual(snapshot(blackboard=self.bb, references=True)['research_models']['items'][0]['blackboard_ref'], goal)
+        self.bb.write(BlackboardLayer.ASSET, 'login', {'value': '新版输入'})
+        item = research_snapshot(self.bb)['items'][0]
+        self.assertEqual(item['basis_changes'], [{'ref': 'asset:login@1', 'current_version': 2}])
+        self.assertEqual(item['assessment'], 'model_reported')
+        revised = self.call('exploration_write', {'record_id': goal['record_id'], 'version': goal['version'],
+            'node_type': 'goal', 'text': model['objective'], 'state': 'running',
+            'mechanism': {'remaining_unknowns': [], 'capability_refs': ['asset:login@2']}})
+        self.assertTrue(revised['ok'], revised)
+        saved = self.bb.read(BlackboardLayer.TOPOLOGY, goal['record_id'])['mechanism']
+        self.assertEqual(saved['controlled_inputs'], ['作业描述'])
+        self.assertEqual(research_snapshot(self.bb)['items'][0]['basis_changes'], [])
+        self.assertFalse(self.call('exploration_write', {'node_type': 'attempt', 'text': '错误归属',
+            'state': 'running', 'mechanism': model})['ok'])
+        self.assertFalse(self.call('exploration_write', {'node_type': 'goal', 'text': '错误结构',
+            'state': 'running', 'mechanism': {'unknown': '不可静默忽略'}})['ok'])
+        current = self.bb.read_versioned(BlackboardLayer.TOPOLOGY, goal['record_id'])
+        self.assertFalse(self.call('exploration_write', {'record_id': goal['record_id'], 'version': current[1],
+            'node_type': 'attempt', 'text': '错误类型迁移', 'state': 'running'})['ok'])
+        self.assertTrue(self.call('exploration_write', {'record_id': goal['record_id'], 'version': current[1],
+            'node_type': 'goal', 'text': model['objective'], 'state': 'closed'})['ok'])
+        self.assertEqual(research_snapshot(self.bb)['items'], [])
+        self.assertEqual(self.bb.read(BlackboardLayer.TOPOLOGY, goal['record_id'])['mechanism'], saved)
+
     def call(self, name: str, args: dict, role: AgentType = AgentType.CTF_WEB) -> dict:
         return execute(self.bb, name, args, actor='fixture', agent_type=role, source={'task_id': 'task-a'})
 
@@ -59,6 +93,108 @@ class ExplorationGraphTests(unittest.TestCase):
             self.assertFalse(self.call('exploration_write', {**update, 'version': 2}, role)['ok'])
             self.assertTrue(self.call('graph_read', {'graph': 'exploration'}, role)['ok'])
         self.assertEqual(self.bb.read_versioned(BlackboardLayer.TOPOLOGY, ref['record_id'])[1], 2)
+
+    def test_goal_criteria_and_inconclusive_attempt_survive_revisions_without_closing_parent(self) -> None:
+        goal = self.create(node_type='goal', text='生成可重放的转换结果',
+                           criteria={'success': '独立环境重放得到相同输出', 'conditions': '给定样本版本'})
+        hypothesis = self.create(text='转换可能依赖字符编码',
+                                 parent_refs=[f'topology:{goal["record_id"]}'])
+        attempt = self.create(node_type='attempt', text='比较两个编码的结果', state='blocked',
+            reason='控制样本未完成转换', parent_refs=[f'topology:{hypothesis["record_id"]}'],
+            criteria={'validity': 'invalid', 'outcome': 'inconclusive',
+                      'conditions': '控制样本运行失败', 'expected_signal': '输出出现可比较差异'})
+        old = self.bb.read_versioned(BlackboardLayer.TOPOLOGY, attempt['record_id'])
+        bad = self.call('exploration_write', {'record_id': attempt['record_id'], 'version': old[1],
+            'node_type': 'attempt', 'text': old[0]['text'], 'state': 'refuted', 'reason': '未见差异'})
+        self.assertFalse(bad['ok'])
+        self.assertEqual(self.bb.read_versioned(BlackboardLayer.TOPOLOGY, attempt['record_id']), old)
+        # 修复对照后复用稳定节点，替换本次实验判据；父目标与假设的状态由模型独立修订。
+        updated = self.call('exploration_write', {'record_id': attempt['record_id'], 'version': old[1],
+            'node_type': 'attempt', 'text': old[0]['text'], 'state': 'supported',
+            'criteria': {'validity': 'valid', 'outcome': 'supporting', 'conditions': '两组控制样本均成功'},
+            'evidence_refs': ['execution:comparison']})
+        self.assertTrue(updated['ok'], updated)
+        self.assertEqual(self.bb.read(BlackboardLayer.TOPOLOGY, hypothesis['record_id'])['state'], 'open')
+        reopened = Blackboard(Path(self.tmp.name) / 'blackboard.db', readonly=True)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.read(BlackboardLayer.TOPOLOGY, goal['record_id'])['criteria']['success'],
+                         '独立环境重放得到相同输出')
+        self.assertEqual(reopened.read(BlackboardLayer.TOPOLOGY, attempt['record_id'])['criteria']['validity'], 'valid')
+
+    def test_invalid_experiment_metadata_is_rejected_without_writing(self) -> None:
+        invalid = [
+            {'validity': 'unknown', 'outcome': 'refuting'},
+            {'validity': 'invalid', 'outcome': 'supporting'},
+            {'outcome': 'refuting'}, {'validity': []}, {'conditions': 123},
+            {'success': 'x' * 2001}, {'unexpected': 'field'}, [],
+        ]
+        for value in invalid:
+            with self.subTest(criteria=value):
+                self.assertFalse(self.call('exploration_write', {'node_type': 'attempt', 'text': '对照',
+                    'state': 'running', 'criteria': value})['ok'])
+        self.assertFalse(self.call('exploration_write', {'node_type': 'hypothesis', 'text': '解释',
+            'state': 'open', 'criteria': {'validity': 'valid'}})['ok'])
+        self.assertEqual(self.call('graph_read', {'graph': 'exploration'})['total'], 0)
+
+    def test_closed_hypothesis_reopens_only_with_explicit_reason_and_changed_evidence(self) -> None:
+        from spiritscout.blackboard.hypotheses import (
+            resolve,
+            summary,
+            transition,
+            upsert,
+        )
+
+        for terminal in ('refuted', 'exhausted'):
+            with self.subTest(state=terminal):
+                proposal = {'claim': f'编码差异 {terminal}', 'subject': 'fixture', 'test_type': 'encoding',
+                            'evidence_refs': ['asset:login@1'], 'actor': 'fixture', 'agent_type': AgentType.CTF_MISC}
+                initial = upsert(self.bb, **proposal)
+                closed = transition(self.bb, initial['hypothesis_ref'], state=terminal, reason='当前样本无信号',
+                    outcome='counter_signal', evidence_refs=['asset:login@2'], actor='fixture', agent_type=AgentType.CTF_MISC)
+                if terminal == 'refuted':
+                    legacy, version = resolve(self.bb, closed['hypothesis_ref'])[1:]
+                    legacy.pop('closure_evidence_refs')
+                    legacy['criteria'] = {'conditions': '原样本版本'}
+                    self.bb.write(BlackboardLayer.TOPOLOGY, initial['hypothesis_id'], legacy,
+                                  agent_type=AgentType.CTF_MISC, updated_by='fixture', expected_version=version)
+                for refs in ([], ['asset:login@1'], ['asset:login@2']):
+                    with self.assertRaises(ValueError):
+                        upsert(self.bb, **{**proposal, 'evidence_refs': refs}, revalidate_reason='重新考虑')
+                # 新观察本身不自动改判；随后明确解释条件变化才重新进入活动队列。
+                observed = upsert(self.bb, **{**proposal, 'evidence_refs': ['asset:login@3']})
+                self.assertEqual(observed['state'], terminal)
+                reopened = upsert(self.bb, **{**proposal, 'evidence_refs': ['asset:login@3']},
+                                  revalidate_reason='样本版本发生变化，需要重新区分编码影响')
+                self.assertEqual(reopened['hypothesis_id'], initial['hypothesis_id'])
+                self.assertEqual(reopened['state'], 'investigating')
+                self.assertEqual([a['outcome'] for a in reopened['attempts']], ['counter_signal', 'revalidation'])
+                self.assertEqual(reopened['evidence_refs'], ['asset:login@3'])
+                self.assertIn(reopened['hypothesis_ref'], [item['hypothesis_ref'] for item in summary(self.bb)['active']])
+                self.assertGreater(resolve(self.bb, closed['hypothesis_ref'])[2], 2)
+                if terminal == 'refuted':
+                    self.assertEqual(reopened['criteria'], {'conditions': '原样本版本'})
+                # 引用目录已满也不能丢掉重开依据；历史原文仍在版本记录内。
+                filled = upsert(self.bb, **{**proposal, 'claim': f'多证据 {terminal}',
+                                           'evidence_refs': [f'old-{i}' for i in range(32)]})
+                transition(self.bb, filled['hypothesis_ref'], state=terminal, reason='原对照无信号',
+                           actor='fixture', agent_type=AgentType.CTF_MISC)
+                new = upsert(self.bb, **{**proposal, 'claim': f'多证据 {terminal}', 'evidence_refs': ['new-proof']},
+                             revalidate_reason='新增控制样本改变判断')
+                self.assertEqual(new['state'], 'investigating')
+                self.assertIn('new-proof', new['evidence_refs'])
+                # 已交付的新支持信号直接修订旧否定，不要求再开一轮先声明“重开”。
+                support = upsert(self.bb, **{**proposal, 'claim': f'新支持 {terminal}',
+                                             'evidence_refs': [f'closed-{i}' for i in range(32)]})
+                closed_support = transition(self.bb, support['hypothesis_ref'], state=terminal,
+                    reason='旧样本无支持信号', actor='fixture', agent_type=AgentType.CTF_MISC)
+                with self.assertRaises(ValueError):
+                    transition(self.bb, closed_support['hypothesis_ref'], state='supported', outcome='supporting_signal',
+                        evidence_refs=support['evidence_refs'], reason='重复旧依据', actor='fixture', agent_type=AgentType.CTF_MISC)
+                revised_support = transition(self.bb, closed_support['hypothesis_ref'], state='supported', outcome='supporting_signal',
+                    evidence_refs=['asset:login@4'], reason='新实验出现实际支持信号', actor='fixture', agent_type=AgentType.CTF_MISC)
+                self.assertEqual(revised_support['state'], 'supported')
+                self.assertEqual(len(revised_support['attempts']), 2)
+                self.assertIn('asset:login@4', revised_support['evidence_refs'])
 
     def test_bad_references_do_not_write_nodes_and_asset_directory_supports_legacy_ctf(self) -> None:
         for field, value in [('asset_refs', ['asset:missing']), ('parent_refs', ['asset:login']),

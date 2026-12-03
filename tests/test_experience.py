@@ -48,6 +48,25 @@ def _authorization() -> Authorization:
                          target_description="example.test")
 
 
+def supported_observation(bb, text='登录请求的已知账号与未知账号响应可稳定区分', key='observation'):
+    from spiritscout.tools.journal import ExecutionJournal
+
+    journal = ExecutionJournal(bb, bb.database_path.parent, 'fixture')
+    journal.begin('inv-' + key, 'http_probe', 'fixture', 'never')
+    journal.transition('inv-' + key, 'succeeded')
+    bb.write(BlackboardLayer.TOPOLOGY, key, {'kind': 'finding', 'type': 'fact',
+             'text': text, 'evidence_refs': ['inv-' + key]})
+
+
+def distilled_item(text, quote='登录请求的已知账号与未知账号响应可稳定区分'):
+    return {'insight': text, 'context': '存在账号判读差异的会员登录', 'tags': ['登录', '差分'],
+            'novelty': '相同请求条件下只改变账号时响应可区分',
+            'source_refs': ['topology:observation@1'], 'source_quotes': [quote],
+            'transfer': {'phenomenon': '账号输入对应不同响应', 'preconditions': '已知有效账号作阳性对照',
+                         'capability': '区分账号存在性', 'failure_modes': '限流或不同身份条件会破坏对照',
+                         'validation': '同条件对照响应差异稳定'}}
+
+
 class ExperienceStoreTests(unittest.TestCase):
     def test_db_path_follows_root_or_workspace(self) -> None:
         self.assertEqual(experience_db_path("", ".spiritscout"),
@@ -290,6 +309,7 @@ class DistillTests(unittest.IsolatedAsyncioTestCase):
                 audit=audit, gateway=None, blackboard=blackboard,
                 agent_models={"master": ""}, authorization=_authorization(),
                 cfg=SimpleNamespace(experience=SimpleNamespace(distill_timeout_seconds=45)))
+            supported_observation(blackboard)
             captured: dict[str, int] = {}
 
             async def fake_distill(gateway, experience, digest, *, timeout_seconds,
@@ -319,12 +339,9 @@ class DistillTests(unittest.IsolatedAsyncioTestCase):
             audit = NullAuditLogger()
             store = ExperienceStore(Path(tmp) / "experience.db", audit=audit)
             blackboard = Blackboard(Path(tmp) / "bb.db")
-            payload = json.dumps({"insights": [
-                {"insight": "该平台对高频请求按秒级限流，批量测试需要间隔",
-                 "context": "接口探测", "tags": ["限流"]},
-                {"insight": "改包后要看业务字段是否真的变更，而不止响应码",
-                 "context": "越权类测试", "tags": ["web", "越权"]},
-            ]}, ensure_ascii=False)
+            supported_observation(blackboard)
+            payload = json.dumps({'insights': [distilled_item('登录接口在同条件下暴露账号存在性差异'),
+                                               distilled_item('登录错误差异的有效性依赖阳性账号对照')]}, ensure_ascii=False)
             gateway = ModelGateway(
                 ModelRegistry([ModelEntry(model="fixture", provider="mock")]),
                 audit=audit, mock_backend=MockBackend(script=[payload]))
@@ -363,9 +380,7 @@ class DistillTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             audit = NullAuditLogger()
             store = ExperienceStore(Path(tmp) / "experience.db", audit=audit)
-            payload = json.dumps({"insights": [
-                {"insight": "正文为空要看是否被额度掐断，而不是当作无事发生",
-                 "context": "思考型模型输出", "tags": ["模型"]}]}, ensure_ascii=False)
+            payload = json.dumps({'insights': [distilled_item('登录错误提示可用于同条件账号存在性判读')]}, ensure_ascii=False)
             calls: list[dict] = []
 
             class FlakyGateway:
@@ -383,7 +398,8 @@ class DistillTests(unittest.IsolatedAsyncioTestCase):
 
             try:
                 result = await _distill_experience(
-                    FlakyGateway(), store, {"target": "https://b.example"},
+                    FlakyGateway(), store, {'evidence_catalog': [{'ref': 'topology:observation@1',
+                        'summary': '登录请求的已知账号与未知账号响应可稳定区分', 'evidence_state': 'supported'}]},
                     timeout_seconds=30, audit=audit, source_session="sess-x")
                 stored = store.count()
             finally:
@@ -434,7 +450,7 @@ class DistillTests(unittest.IsolatedAsyncioTestCase):
                 blackboard.close()
             self.assertEqual(digest["trials"][0]["route"], "idor")
             self.assertIn("健康度", digest["trials"][0]["note"])
-            self.assertTrue(_worth_distilling(digest))
+            self.assertFalse(_worth_distilling(digest), "仅剪枝回执不能产生技术经验")
             self.assertFalse(_worth_distilling({"outcome": "cancelled"}))
 
 

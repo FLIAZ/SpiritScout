@@ -58,7 +58,7 @@ class StepResult:
 
     ok: bool
     value: float = 0.0                       # 本步价值增量 0~1（喂健康度价值分）
-    progress_delta: float = 0.0
+    progress_delta: float | None = None  # None 沿用有限步骤进度；0 表示没有目标进度依据。
     findings: list[dict[str, Any]] = field(default_factory=list)
     blockers: list[dict[str, Any]] = field(default_factory=list)
     note: str = ""
@@ -233,9 +233,16 @@ class SubAgent(abc.ABC):
         try:
             return await self._run_task(task)
         finally:
-            getattr(self, "_task_observations", {}).pop(task.task_id, None)
-            getattr(self, "_completion_assessments", {}).pop(task.task_id, None)
-            current_execution_scope.reset(token)
+            try:
+                close_children = getattr(self, '_close_child_tasks', None)
+                if close_children is not None:
+                    from spiritscout.core.cleanup import finish_cleanup
+
+                    await finish_cleanup(close_children(task))
+            finally:
+                getattr(self, "_task_observations", {}).pop(task.task_id, None)
+                getattr(self, "_completion_assessments", {}).pop(task.task_id, None)
+                current_execution_scope.reset(token)
 
     async def _run_task(self, task: Task) -> dict[str, Any]:
         """执行一个任务包：路线生成 → 并发执行 → 汇总上报。"""
@@ -317,7 +324,8 @@ class SubAgent(abc.ABC):
                 "完成后返回 status（completed/partial/blocked）、reason、missing、evidence_refs、"
                 "resolved_unknowns、findings；发现安全假设时可返回 hypotheses，每项含 claim、subject、"
                 "evidence_refs，按需补充 test_type、expected_signal、counter_signal、next_minimal_experiment、"
-                "stop_condition；引用假设时返回 hypothesis_outcome（supporting_signal/refuted/inconclusive）。"
+                "stop_condition；条件变化重开原假设时附 revalidate_reason 和新增证据。"
+                "引用假设时返回 hypothesis_outcome（supporting_signal/refuted/inconclusive）。"
                 "漏洞候选 findings 每项含 vuln_type、title、endpoint、parameter、severity、"
                 "evidence:[{body_ref,quote,part:body|headers} 或 {execution_id,quote}]；"
                 "quote 简短逐字引用实际响应或工具输出。证据形态由漏洞性质决定；"
@@ -360,6 +368,7 @@ class SubAgent(abc.ABC):
                     "evidence_refs（实际 inv-*、asset:/topology: 黑板引用或 traffic:记录ID）、resolved_unknowns；"
                     "body_ref/script_ref 用于读取，不代替证据引用。如已有足够证据形成可证伪漏洞假设，"
                     "可同时返回 hypotheses，每项含 claim、subject、evidence_refs；按需补充类型、信号与后续实验。"
+                    "条件变化重开原假设时附 revalidate_reason 和新增证据。"
                     "任务引用假设时同时返回 hypothesis_outcome（supporting_signal/refuted/inconclusive）；"
                     "仅有资产/脚本或参数错误不是支持信号。没有漏洞也可 completed，不能为了交付编造假设。"),
                 "observations": [{key: value for key, value in item.items() if key != "_result"}
@@ -377,14 +386,10 @@ class SubAgent(abc.ABC):
         if bb is not None and refs:
             from spiritscout.blackboard.provenance import resolve_source
 
+            workspace = str(self.ctx.builtin_ctx.get('workspace_root') or '')
             with bb.transaction() as conn:
-                resolved_refs = [ref for ref in refs if resolve_source(conn, ref).get("resolved")]
-            workspace = str(self.ctx.builtin_ctx.get("workspace_root") or "")
-            if workspace:
-                from spiritscout.traffic.recorder import detail
-
-                resolved_refs.extend(ref for ref in refs if ref.startswith("traffic:")
-                                     and ref[8:].isdigit() and detail(Path(workspace), int(ref[8:])) is not None)
+                resolved_refs = [ref for ref in refs if resolve_source(
+                    conn, ref, workspace=Path(workspace) if workspace else None).get('resolved')]
             refs = list(dict.fromkeys(resolved_refs))
         assessment = {**assessment, "evidence_refs": refs}
         summary["completion_assessment"] = assessment
@@ -411,10 +416,21 @@ class SubAgent(abc.ABC):
                 if not sources:
                     continue
                 optional = {key: str(hypothesis.get(key) or "") for key in (
-                    "expected_signal", "counter_signal", "next_minimal_experiment", "stop_condition")}
-                upsert(bb, **{key: hypothesis[key] for key in required}, evidence_refs=sources,
-                       test_type=str(hypothesis.get("test_type") or "unknown"), **optional,
-                       actor=self.agent_id, agent_type=self.agent_type)
+                    "expected_signal", "counter_signal", "next_minimal_experiment", "stop_condition", "revalidate_reason")}
+                proposal = {**{key: hypothesis[key] for key in required}, "evidence_refs": sources,
+                            "test_type": str(hypothesis.get("test_type") or "unknown"), **optional,
+                            "actor": self.agent_id, "agent_type": self.agent_type}
+                try:
+                    upsert(bb, **proposal)
+                except ValueError as exc:
+                    if not optional["revalidate_reason"]:
+                        raise
+                    # 保留新证据，但拒绝无依据的重开；拒绝原因进入交接和审计。
+                    summary["handoff"].setdefault("revalidation_rejected", []).append(str(exc))
+                    self.ctx.audit.log("hypothesis.revalidation_rejected", self.agent_id, {
+                        "task_id": task.task_id, "reason": str(exc),
+                    })
+                    upsert(bb, **{**proposal, "revalidate_reason": ""})
         if assessment["status"] != "completed" or missing or not refs:
             reason = str(assessment.get("reason") or "调查契约仍有未完成判据")[:500]
             if assessment["status"] == "completed":
@@ -447,22 +463,24 @@ class SubAgent(abc.ABC):
                 and (assessment is None or outcome == "supporting_signal")):
             state, outcome = "supported", "supporting_signal"
             reason = "最小实验产出结构化发现，已形成待复核支持信号"
+        elif task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.PRUNED}:
+            state, outcome = "blocked", task.status.value
+            reason = str(summary.get("incomplete_reason") or "任务未完成最小实验")[:500]
         elif blockers:
             state, outcome = "blocked", "prerequisite_missing"
             reason = str(next((item.get("description") or item.get("prerequisite")
                                for item in blockers if isinstance(item, dict)),
                               "最小实验缺少必要前置条件"))[:500]
-        elif outcome == "refuted" and summary.get("contract_satisfied", True):
+        elif (outcome == "refuted" and task.status == TaskStatus.DONE
+                and summary.get("contract_satisfied") is True
+                and assessment.get("status") == "completed" and evidence_refs):
             state, outcome = "refuted", "counter_signal"
             reason = str(assessment.get("reason") or "有效对照反驳当前假设")[:500]
         elif assessment is not None and task.status == TaskStatus.DONE:
             state, outcome, reason = "investigating", "inconclusive", "已完成调查，但证据不足以支持或反驳假设"
         elif task.status == TaskStatus.DONE and summary.get("contract_satisfied", True):
-            state, outcome = "exhausted", "no_supporting_signal"
-            reason = "已完成约定最小实验但未产出支持信号；零命中不代表全局无漏洞"
-        elif task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.PRUNED}:
-            state, outcome = "blocked", task.status.value
-            reason = str(summary.get("incomplete_reason") or "任务未完成最小实验")[:500]
+            state, outcome = "investigating", "inconclusive"
+            reason = "任务已结束，但没有明确的假设结论；零发现不能关闭假设"
         else:
             state, outcome, reason = "investigating", task.status.value, "假设仍在验证中"
         try:
@@ -775,7 +793,8 @@ class SubAgent(abc.ABC):
             route.steps_succeeded += 1
             route.consecutive_failures = 0
             route.value_score = min(route.value_score + result.value, 1.0)
-            route.progress = min(route.progress + (result.progress_delta or 1.0 / total_steps), 1.0)
+            delta = 1.0 / total_steps if result.progress_delta is None else result.progress_delta
+            route.progress = min(route.progress + delta, 1.0)
         else:
             route.steps_failed += 1
             route.consecutive_failures += 1
@@ -897,7 +916,9 @@ class SubAgent(abc.ABC):
             "opportunity_ref": str(contract.get("opportunity_ref") or "")[:200],
             "opportunity_revision": str(contract.get("opportunity_revision") or "")[:40],
             "opportunity_score": int(contract.get("opportunity_score") or 0),
-            "established_facts": conclusions,
+            # 自由文本总结可能混有猜测和无效阴性，不能自动成为下一任务的事实。
+            "established_facts": [],
+            "reported_conclusions": conclusions,
             "resolved_unknowns": [str(value)[:300] for value in
                                   contract.get("resolved_unknowns", [])[:12]
                                   if isinstance(value, str)],
@@ -982,10 +1003,6 @@ class SubAgent(abc.ABC):
             rules = str(task.payload.get("rules", "")).strip()
             if rules:
                 intent["rules"] = rules
-            exps = (task.payload.get("recent_experience") or []) if getattr(
-                getattr(self.ctx, "policy", None), "mode", None) != RunMode.SRC else []
-            if exps:
-                intent["experience"] = [str(e)[:200] for e in exps[-3:]]
             intent = {k: v for k, v in intent.items() if v}
             if intent:
                 user_obj = {**user_obj, "task_intent": intent}
@@ -1013,9 +1030,14 @@ class SubAgent(abc.ABC):
 
         execution = current_execution_scope.get() or ExecutionScope()
         memory_key = f"{task.task_id if task else 'local'}:{execution.route_id}:{role}"
-        from spiritscout.gateway.progress import EXPLORATION_PROGRESS_GUIDANCE
+        from spiritscout.gateway.progress import (
+            EXPLORATION_PROGRESS_GUIDANCE,
+            JSON_PROGRESS_GUIDANCE,
+        )
 
-        user_obj = {**user_obj, 'exploration_display': EXPLORATION_PROGRESS_GUIDANCE}
+        src_common = getattr(getattr(self.ctx, "policy", None), "mode", None) == RunMode.SRC
+        user_obj = {**user_obj, 'exploration_display': (
+            JSON_PROGRESS_GUIDANCE if src_common else EXPLORATION_PROGRESS_GUIDANCE)}
         from spiritscout.agents.profiles import get_profile
         from spiritscout.tools.background import NAMES as BACKGROUND_NAMES
         from spiritscout.tools.background import SCHEMAS as BACKGROUND_SCHEMAS
@@ -1023,13 +1045,13 @@ class SubAgent(abc.ABC):
         from spiritscout.tools.cyberchef import NAMES as CYBERCHEF_NAMES
         from spiritscout.tools.cyberchef import SCHEMAS as CYBERCHEF_SCHEMAS
         from spiritscout.tools.images import SCHEMA as IMAGE_SCHEMA
+        from spiritscout.tools.spec import ToolResult
         from spiritscout.tools.web_search import SEARCH_SCHEMA
         from spiritscout.traffic.tools import NAMES as TRAFFIC_NAMES
         from spiritscout.traffic.tools import SCHEMAS as TRAFFIC_SCHEMAS
 
         cve_allowed = get_profile(self.agent_type).allows_tool('cve_lookup')
         local_allowed = get_profile(self.agent_type).allows_tool('cyberchef_bake')
-        src_common = getattr(getattr(self.ctx, "policy", None), "mode", None) == RunMode.SRC
         traffic_allowed = src_common or get_profile(self.agent_type).allows_tool('traffic_search')
         background_allowed = get_profile(self.agent_type).allows_tool('sandbox_exec')
         if role == 'task_completion':
@@ -1067,15 +1089,22 @@ class SubAgent(abc.ABC):
         if investigation:
             from spiritscout.tools.catalog import MCP_PROXY_SCHEMAS
 
+            network_tools = ''.join(
+                f'{name}（{parameters}）、' for name, parameters in (
+                    ('dns_resolve', 'host'), ('tcp_scan', 'host、ports 整数数组'))
+                if get_profile(self.agent_type).allows_tool(name))
             local_contract += ('\n通过 local_tool 执行调查，可调用 '
                                'http_probe（url、method、params 查询参数、data 请求体、headers、secret_headers、'
-                               'secret_cookies、secret_params、max_redirects、refresh、action）、dns_resolve（host）、'
-                               'tcp_scan（host、ports 整数数组），仅使用当前角色允许的工具。非 GET/HEAD/OPTIONS '
+                               'secret_cookies、secret_params、max_redirects、refresh、action）、'
+                               + network_tools + '仅使用当前角色允许的工具。非 GET/HEAD/OPTIONS '
                                '必须显式声明 action（只读验证为 analysis，写入为 intrusive_write；其他危险类别如实声明），'
                                '不能因 HTTP 工具标为只读就省略。HTTP 方法由实验决定，'
                                '所有动作仍经过现有范围与审批策略；工具可达和 DNS 关联不构成扩围授权。'
                                '浏览器及其他外部能力按需通过 mcp_search 查询、mcp_call 调用，不注入全目录。契约：'
                                + json.dumps(MCP_PROXY_SCHEMAS, ensure_ascii=False, separators=(',', ':')))
+        if local_contract:
+            local_contract += ('\n本地调用统一格式：{"local_tool":{"name":"工具名","arguments":{工具参数}}}。'
+                               '每次一项调用；不要使用 calls 数组或把工具名当作对象键。')
         if background_allowed:
             local_contract += ('\n持续 Shell 使用 shell_start；有其他独立工作时使用 shell_watch 注册输出条件后继续推进，通知自动回灌；仅在当前分支确实依赖结果时 shell_wait，其他 Agent 不受影响。task_wait 用于定时挂起，不要轮询。收尾前确认后台工作结果或明确停止，不得把运行中当作成功。参数契约：'
                                + json.dumps(BACKGROUND_SCHEMAS, ensure_ascii=False))
@@ -1117,6 +1146,25 @@ class SubAgent(abc.ABC):
                     self.ctx.builtin_ctx.get("workspace_scope", ""))
                 if ready:
                     local_observations.append({"name":"background_notifications", "result":ready})
+                ring = getattr(self.ctx, 'ring', None)
+                plan_revision = task.payload.get('plan_revision', 0) if task else 0
+                if ring and task:
+                    hints = ring.hints_for(task.task_id)
+                    if hints:
+                        user_obj = {**user_obj, 'mentor_hints': hints}
+                if plan_revision and task:
+                    user_obj = {**user_obj, 'current_plan_contract': task.payload.get('investigation_contract', {})}
+                live_steering = ring.steerings_for(self.agent_type.value, task_id=task.task_id) if ring and task else []
+                seen_instructions = {row['id'] for row in live_steering}
+                if live_steering:
+                    user_obj = {**user_obj, '灵枢当前指令': live_steering}
+                if getattr(self.ctx, 'mode', None) == RunMode.COMPETITION:
+                    from spiritscout.gateway.normal_context import project_observations
+
+                    budget_for = getattr(self.ctx.gateway, 'context_budget', None)
+                    observation_budget = budget_for(task_type='execution') if callable(budget_for) else None
+                    project_observations(getattr(self.ctx, 'blackboard', None), local_observations,
+                        budget=observation_budget, actor=self.agent_id, task_id=task.task_id if task else '')
                 resp = await chat_decision(
                     self.ctx.gateway,
                     decision_messages(self._system_prompt() + f"\nROLE: {role}" + search_contract + local_contract
@@ -1134,6 +1182,15 @@ class SubAgent(abc.ABC):
                 data = extract_json(resp.content)
                 if not isinstance(data, dict):
                     return None
+                if task and plan_revision != task.payload.get('plan_revision', 0):
+                    local_observations.append({'name': 'plan_changed',
+                        'result': '生成期间计划判据已修订，旧提案未执行；按最新契约继续。'})
+                    continue
+                if ring and task and any(row['id'] not in seen_instructions for row in ring.steerings_for(
+                        self.agent_type.value, task_id=task.task_id)):
+                    local_observations.append({'name': 'instruction_changed',
+                        'result': '生成期间收到新指导，旧提案未执行；先处理最新指令。'})
+                    continue
                 local_request = data.get('local_tool')
                 if isinstance(local_request, dict):
                     name = local_request.get('name')
@@ -1163,8 +1220,6 @@ class SubAgent(abc.ABC):
                                         and (investigation or str(arguments.get('method', 'GET')).upper() in {'GET', 'HEAD'}))
                                     or (background_allowed and name in BACKGROUND_NAMES)
                                     or (cve_allowed and name == "cve_lookup"))):
-                        from spiritscout.tools.spec import ToolResult
-
                         result = ToolResult(tool=str(name), ok=False,
                                             error='local_tool 只接受当前角色可用的本地工具和参数对象')
                     else:
@@ -1174,14 +1229,31 @@ class SubAgent(abc.ABC):
                         try:
                             if mcp_search:
                                 from spiritscout.tools.catalog import search_mcp_tools
-                                from spiritscout.tools.spec import ToolResult
 
                                 catalog = search_mcp_tools(getattr(self.ctx, 'mcp_tools', None) or {},
                                     str(arguments.get('query') or ''), offset=int(arguments.get('offset') or 0),
                                     limit=int(arguments.get('limit') or 3))
                                 result = ToolResult(tool='mcp_search', ok=True, stdout=json.dumps(catalog, ensure_ascii=False))
                             else:
-                                result = await self.ctx.tools.call(name, arguments, **self.ctx.builtin_ctx)
+                                if name in {'shell_wait', 'task_wait'} and ring and task:
+                                    work = asyncio.create_task(self.ctx.tools.call(name, arguments, **self.ctx.builtin_ctx))
+                                    guidance = asyncio.create_task(ring.wait_for_steering(
+                                        self.agent_type.value, task_id=task.task_id, seen_ids=seen_instructions))
+                                    try:
+                                        done, _ = await asyncio.wait({work, guidance}, return_when=asyncio.FIRST_COMPLETED)
+                                        if work in done:
+                                            result = work.result()
+                                        else:
+                                            result = ToolResult(tool=name, ok=True, stdout=(
+                                                '有本任务的新指导，已结束等待；后台进程尚未停止，先核对新要求，'
+                                                '需要停止时调用 shell_stop。'))
+                                    finally:
+                                        for pending in (work, guidance):
+                                            if not pending.done():
+                                                pending.cancel()
+                                        await asyncio.gather(work, guidance, return_exceptions=True)
+                                else:
+                                    result = await self.ctx.tools.call(name, arguments, **self.ctx.builtin_ctx)
                         finally:
                             current_execution_scope.reset(token)
                     text = result.stdout or result.failure_reason()
@@ -1218,8 +1290,6 @@ class SubAgent(abc.ABC):
                 if search_allowed(self.ctx) and role != "task_completion":
                     result = await self.ctx.tools.call("web_search", request, **self.ctx.builtin_ctx)
                 else:
-                    from spiritscout.tools.spec import ToolResult
-
                     result = ToolResult(tool="web_search", ok=False, error="智能体模式禁止公开网页搜索")
                 self.ctx.audit.log("agent.tool_result", self.agent_id, {**detail,
                     "id": call_id, "name": "web_search", "ok": result.ok,

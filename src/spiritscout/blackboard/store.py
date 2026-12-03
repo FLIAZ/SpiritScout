@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS bb_records (
     PRIMARY KEY (layer, record_id)
 );
 CREATE INDEX IF NOT EXISTS idx_bb_dedup ON bb_records(layer, dedup_key);
+CREATE INDEX IF NOT EXISTS idx_bb_research_model ON bb_records(layer, json_extract(data, '$.research_model'), updated_at DESC);
 CREATE TABLE IF NOT EXISTS bb_record_history (
     layer TEXT NOT NULL, record_id TEXT NOT NULL, version INTEGER NOT NULL,
     data TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -251,6 +252,25 @@ class Blackboard:
             from spiritscout.blackboard.provenance import evidence_view
             return (evidence_view(self._conn, json.loads(row["data"])), row["version"]) if row else None
 
+    def record_versions(self, references: list[tuple[BlackboardLayer, str]]) -> dict[tuple[BlackboardLayer, str], int | None]:
+        """批量读取版本元数据；督导检查不解码正文，也不逐条往返数据库。"""
+        result = dict.fromkeys(references)
+        grouped: dict[BlackboardLayer, list[str]] = {}
+        for layer, record_id in result:
+            grouped.setdefault(layer, []).append(record_id)
+        if not result:
+            return result
+        with self._lock, self._read_snapshot():
+            for layer, keys in grouped.items():
+                for start in range(0, len(keys), 400):
+                    page = keys[start:start + 400]
+                    rows = self._conn.execute(
+                        'SELECT record_id,version FROM bb_records WHERE layer=? AND record_id IN ('
+                        + ','.join('?' for _ in page) + ')', [layer.value, *page]).fetchall()
+                    for row in rows:
+                        result[(layer, row['record_id'])] = row['version']
+        return result
+
     def query(
         self,
         layer: BlackboardLayer,
@@ -268,8 +288,9 @@ class Blackboard:
             field, value = data_filter
             if not field.isidentifier():
                 raise ValueError("黑板筛选字段必须为标识符")
-            sql += " AND json_extract(data, ?)=?"
-            params.extend((f'$.{field}', value))
+            # 字段已按标识符校验；固定 JSON 路径让 SQLite 能使用对应的表达式索引。
+            sql += f" AND json_extract(data, '$.{field}')=?"
+            params.append(value)
         sql += " ORDER BY updated_at DESC LIMIT ?"
         params.append(limit)
         with self._lock, self._read_snapshot():

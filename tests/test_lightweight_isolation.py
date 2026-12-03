@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from unittest.mock import patch as mock_patch
 
 from spiritscout.config.settings import ModelEntry
 from spiritscout.core.audit import NullAuditLogger
-from spiritscout.core.models import AgentType, RunMode
+from spiritscout.core.models import AgentType, RunMode, Task
 from spiritscout.ctf.agents import CTFWebAgent
 from spiritscout.gateway.attempts import AttemptTrace, current_attempt_trace
 from spiritscout.gateway.lightweight import lightweight_enabled
@@ -76,6 +78,29 @@ class EligibilityTests(unittest.TestCase):
         self.assertLessEqual(len(sandbox_scope("x" * 81)), 80)
 
 
+class KnowledgePrefetchTests(unittest.TestCase):
+    def test_web_hint_loads_general_reference_and_explicit_clue_can_load_specialist(self):
+        agent = object.__new__(CTFWebAgent)
+        agent.flag_manager = SimpleNamespace(fix_mode=False)
+        task = Task(task_id="knowledge-fixture", task_type="ctf_solve", target="https://a.test",
+                    agent_type=AgentType.CTF_WEB)
+        skills = [
+            {"skill_id": "web-sqli", "description": "web sqli injection", "body": "SQL evidence"},
+            {"skill_id": "web-xss", "description": "web xss rendering", "body": "Browser evidence"},
+            {"skill_id": "ctf-web", "description": "web investigation", "body": "Inputs and trust boundaries"},
+            {"skill_id": "awdp-sqli", "description": "web sqli patch", "body": "Repair evidence"},
+        ]
+        with mock_patch('spiritscout.ctf.agents._load_sec_skills', return_value=skills):
+            general = agent._light_kb_prefetch(task, {"direction": "web"})
+            self.assertIn('[ctf-web]', general)
+            self.assertNotIn('[web-sqli]', general)
+            self.assertNotIn('[web-xss]', general)
+            explicit = agent._light_kb_prefetch(task, {"direction": "web", "user_type_hints": ["sqli"]})
+            self.assertIn('[web-sqli]', explicit)
+            self.assertNotIn('[web-xss]', explicit)
+            self.assertNotIn('[awdp-sqli]', explicit)
+
+
 class RegistryIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_cannot_forge_runtime_gates_or_remove_false(self):
         async def capture(**kwargs):
@@ -112,6 +137,33 @@ class SandboxIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
+    async def test_migrated_environment_uses_current_packages_without_startup_noise(self):
+        tools = tempfile.TemporaryDirectory(prefix='ss-tool-env-')
+        self.addCleanup(tools.cleanup)
+        environment = Path(tools.name)
+        # 工具层使用系统 Python；主控可来自被沙箱遮蔽的 uv 安装目录。
+        subprocess.run(['/usr/bin/python3', '-m', 'venv', '--without-pip', str(environment)], check=True)
+        version = subprocess.check_output([
+            str(environment / 'bin/python'), '-c',
+            'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")',
+        ], text=True).strip()
+        major, minor = map(int, version.split('.'))
+        current = environment / f'lib/python{version}/site-packages'
+        old = environment / f'lib/python{major}.{minor - 1}/site-packages'
+        old.mkdir(parents=True)
+        (old / 'migration_fixture.py').write_text('raise AssertionError("old Python package loaded")\n')
+        (current / 'migration_fixture.py').write_text('VALUE = "current"\n')
+        (current / '__editable__.spiritscout-0.0.0.pth').write_text('/missing-control-source\n')
+        with mock_patch('spiritscout.tools.sandbox._project_venv', return_value=environment):
+            for language, code in (
+                ('python', 'import migration_fixture; print(migration_fixture.VALUE)'),
+                ('shell', 'python3 -c "import migration_fixture; print(migration_fixture.VALUE)"'),
+            ):
+                with self.subTest(language=language):
+                    result = await self.call(code, language=language)
+                    self.assertEqual(result.stdout, 'current\n')
+                    self.assertEqual(result.stderr, '')
+
     async def test_persistent_tmp_is_per_topic_and_control_directory_is_hidden(self):
         await self.call("printf evidence > /tmp/result")
         same = await self.call("test ! -e ../../.sandbox-tmp; printf '%s' \"$(< /tmp/result)\"")
@@ -134,8 +186,10 @@ class SandboxIsolationTests(unittest.IsolatedAsyncioTestCase):
         light, normal = await asyncio.gather(
             self.call("python3 -c 'print(\"x\" * 6000)'", scope="light"),
             self.call("python3 -c 'print(\"x\" * 6000)'", scope="normal", light=False))
-        self.assertIn("输出超限", light.stdout)
-        self.assertNotIn("输出超限", normal.stdout)
+        self.assertEqual(light.stdout, 'x' * 6000 + '\n', '轻量模式不再强制裁成 4000 字节')
+        self.assertEqual(normal.stdout, light.stdout)
+        self.assertFalse(light.parsed['stdout_capture']['preview_truncated'])
+        self.assertFalse(normal.parsed['stdout_capture']['preview_truncated'])
         for mode, flag in ((RunMode.CTF, False), (RunMode.SRC, True), (RunMode.COMPETITION, True)):
             scope = mode.value + str(flag)
             await self.call("printf old > /tmp/not_persistent", scope=scope, mode=mode, light=flag)

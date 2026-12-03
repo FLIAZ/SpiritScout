@@ -543,6 +543,8 @@ class ResourceStore:
                 "excluded_assets": list(dict.fromkeys(excluded))}
 
     def asset_campaign_targets(self, campaign_id: str) -> dict[str, Any] | None:
+        from spiritscout.assets.reports import HTTP_LIVE_STATES, PROXY_SOURCES
+
         campaign = self.asset_campaign(campaign_id)
         if campaign is None:
             return None
@@ -570,7 +572,7 @@ class ResourceStore:
             if attrs.get("http_status") or attrs.get("http_error"):
                 route = (attrs.get("egress_id", "unknown"), attrs.get("exit_ip", ""))
                 http_by_asset.setdefault(value, {}).setdefault(route, {
-                    **{key: attrs.get(key, "") for key in ("http_status", "http_error", "verification_status", "exit_ip")},
+                    **{key: attrs.get(key, "") for key in ("http_status", "http_error", "verification_status", "exit_ip", "response_source")},
                     "egress_id": route[0], "egress_name": attrs.get("egress_name") or "历史出口未知",
                     "last_seen": row["observed_at"],
                 })
@@ -585,18 +587,32 @@ class ResourceStore:
                             "source": data.get("attrs", {}).get("source") or row["source"],
                             "source_ref": row["source"], "last_seen": row["observed_at"],
                             **{key: data.get("attrs", {}).get(key, "") for key in
-                               ("ip", "cname", "title", "verification_status", "collection_method", "related_domain", "http_status", "url", "http_error", "egress_id", "egress_name", "exit_ip")}})
+                               ("ip", "cname", "title", "verification_status", "collection_method", "related_domain", "http_status", "url", "http_error", "egress_id", "egress_name", "exit_ip", "content_type", "server", "location", "response_source", "evidence_ref", "report_ref", "evidence_time")}})
             details_by_asset[value] = targets[-1]
         for item in targets:
             item["http_status"] = item["http_status"] if isinstance(item.get("http_status"), int) else None
             observations = list(http_by_asset.get(item["value"], {}).values())
+            for observation in observations:
+                code = observation['http_status']
+                if (observation.get('http_error') or observation.get('response_source') in PROXY_SOURCES
+                        or code == 502 and observation.get('response_source') != 'target'):
+                    observation['http_status'] = None
+                    observation['verification_status'] = ('verification_failed' if observation.get('http_error')
+                        or observation.get('response_source') in PROXY_SOURCES else 'unverified')
             if observations:
                 item["http_observations"] = observations
                 successful = next((o for o in observations if isinstance(o["http_status"], int)
-                                   and 200 <= o["http_status"] <= 599), None)
+                                   and not isinstance(o['http_status'], bool)
+                                   and 200 <= o["http_status"] <= 599 and not o.get('http_error')
+                                   and o.get('response_source') not in {'proxy', 'session_proxy'}
+                                   and (o['http_status'] != 502 or o.get('response_source') == 'target')), None)
                 if successful:
-                    item.update({k: successful[k] for k in ("http_status", "egress_id", "egress_name", "exit_ip")})
+                    item.update({k: successful[k] for k in ("http_status", "egress_id", "egress_name", "exit_ip", "response_source")})
                     item.update(verification_status="http_responded", http_error="")
+                else:
+                    item['http_status'] = None
+            if item['verification_status'] in HTTP_LIVE_STATES and not isinstance(item['http_status'], int):
+                item['verification_status'] = 'unverified'
         excluded = campaign.get("config", {}).get("excluded_assets", [])
         return {"campaign_id": campaign_id, "project_id": campaign["project_id"],
                 "targets": targets, "excluded_assets": list(excluded)}
@@ -1043,13 +1059,15 @@ class ResourceStore:
         if source.startswith("asset-campaign:"):
             attrs = data.get("attrs") or {}
             # 收集结果保留可读证据字段，不把请求凭据或整段工具输出带入共享库。
-            for name in ("ip", "cname", "title", "related_domain", "collection_method", "campaign_id", "http_error", "egress_id", "egress_name", "exit_ip"):
+            for name in ("ip", "cname", "title", "related_domain", "collection_method", "campaign_id", "http_error", "egress_id", "egress_name", "exit_ip", "content_type", "server", "location", "response_source", "evidence_ref", "report_ref", "evidence_time"):
                 if isinstance(attrs.get(name), str):
                     selected["attrs"][name] = attrs[name]
             if isinstance(attrs.get("url"), str) and attrs["url"]:
                 selected["attrs"]["url"] = safe_asset({"value": attrs["url"], "asset_type": "url"})[3]["value"]
             if isinstance(attrs.get("http_status"), int) and not isinstance(attrs["http_status"], bool):
                 selected["attrs"]["http_status"] = attrs["http_status"]
+            if isinstance(attrs.get('reported_http_status'), int) and not isinstance(attrs['reported_http_status'], bool):
+                selected['attrs']['reported_http_status'] = attrs['reported_http_status']
         key = hashlib.sha256(identity.encode()).hexdigest()[:24]
         text = json.dumps(selected, ensure_ascii=False, sort_keys=True)
         digest = hashlib.sha256(text.encode()).hexdigest()
@@ -1077,6 +1095,7 @@ class ResourceStore:
     def assets(
         self, query: str = "", offset: int = 0, limit: int = 40, *, host: str = "",
         project: str = "", unclassified: bool = False, kind: str = "", category: str = "",
+        source_session: str = "",
     ) -> dict[str, Any]:
         """资产列表：最新观测/计数/changed/accepted 判据全部按所选作用域。"""
         if project and unclassified:
@@ -1085,6 +1104,9 @@ class ResourceStore:
             raise ValueError("kind 只能是空、asset 或 finding")
         scope_sql, scope_args = _obs_scope(
             "o", project=project, unclassified=unclassified)
+        if source_session:
+            scope_sql = f"({scope_sql}) AND substr(o.source,1,instr(o.source,':')-1)=?"
+            scope_args.append(source_session)
         scoped = "" if scope_sql == "1=1" else " AND " + scope_sql
         scoped_last = (
             "(SELECT MAX(o.observed_at) FROM observations o "
@@ -1094,6 +1116,9 @@ class ResourceStore:
             + scoped + " ORDER BY o.observed_at DESC,o.id DESC LIMIT 1")
         where = ["identity LIKE ?"]
         args: list[Any] = ["%" + query + "%"]
+        if source_session:
+            where.append("EXISTS (SELECT 1 FROM observations o WHERE o.asset_id=assets.id AND " + scope_sql + ")")
+            args.extend(scope_args)
         if host:
             where.append("host=?")
             args.append(host.lower().rstrip("."))

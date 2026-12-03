@@ -6,6 +6,8 @@ import json
 import uuid
 from typing import Any
 
+from spiritscout.blackboard.research import SCHEMA as MECHANISM_SCHEMA
+from spiritscout.blackboard.research import normalize as mechanism
 from spiritscout.core.models import AgentType, BlackboardLayer
 
 KINDS = ('goal', 'hypothesis', 'attempt')
@@ -16,6 +18,8 @@ GUIDANCE = (
     '探索图与事实分开：用 exploration_write 记录目标、假设、尝试及状态，'
     '保留失败/阻塞原因，以 parent_refs 表达模型判断的派生关系，以 asset_refs 关联已有资产。'
     '可用 identity 标明本次实际身份（账号标识/角色，不含凭据），test_type 标明测试方向；'
+    'attempt 用 criteria.validity/outcome 区分有效实验、失效实验与无结论，'
+    '附实际执行证据；身份应与执行通道 identity_id 一致，未核实则保留未知。'
     'evidence_refs 使用实际执行 ID、文件或 layer:record_id@version，确认结果可引用对应漏洞记录。'
     'graph_read 可按图、状态、资产或父节点查找，完整记录用 blackboard_read 按引用读取。'
     '有依据的产出仍用 blackboard_write 发布，可附 exploration_refs/asset_refs；'
@@ -46,13 +50,57 @@ SCHEMAS = [
             'node_type': {'type': 'string', 'enum': list(KINDS)},
             'text': {'type': 'string'}, 'state': {'type': 'string', 'enum': list(STATES)},
             'reason': {'type': 'string'},
+            'mechanism': MECHANISM_SCHEMA,
             'identity': {'type': 'string', 'maxLength': 100, 'description': '本次实际身份或账号标识，不填写密码、Cookie 或验证码'},
             'test_type': {'type': 'string', 'maxLength': 100, 'description': '模型判断的测试方向，例如对象级权限或会话管理'},
+            'criteria': {'type': 'object', 'description': '可选判据：目标的成功条件、假设的适用条件、实验的有效性与结论。失效实验不能反驳假设；结论仅属于当前节点。',
+                'properties': {
+                    **{field: {'type': 'string'} for field in
+                       ('success', 'conditions', 'expected_signal', 'counter_signal', 'alternatives', 'decision_impact', 'cost')},
+                    'validity': {'type': 'string', 'enum': ['valid', 'invalid', 'unknown']},
+                    'outcome': {'type': 'string', 'enum': ['supporting', 'refuting', 'inconclusive']}},
+                'additionalProperties': False},
             **{name: {'type': 'array', 'items': {'type': 'string'}}
                for name in ('parent_refs', 'asset_refs', 'evidence_refs')}},
             'required': ['node_type', 'text', 'state']}}},
 ]
 NAMES = {schema['function']['name'] for schema in SCHEMAS}
+
+
+def criteria(value: Any, *, node_type: str, state: str) -> dict[str, str]:
+    """验证显式判据，不从自然语言、工具成功或子节点状态推断结论。"""
+    if not isinstance(value, dict):
+        raise ValueError('criteria 须为对象')
+    text_fields = ('success', 'conditions', 'expected_signal', 'counter_signal', 'alternatives', 'decision_impact', 'cost')
+    if set(value) - set(text_fields) - {'validity', 'outcome'}:
+        raise ValueError('criteria 含未知字段')
+    clean = {}
+    for field in text_fields:
+        if field not in value:
+            continue
+        if not isinstance(value[field], str) or len(value[field]) > 2000:
+            raise ValueError('criteria 文本须为最多 2000 字符的字符串')
+        clean[field] = value[field].strip()
+    for field, options in (
+        ('validity', {'valid', 'invalid', 'unknown'}),
+        ('outcome', {'supporting', 'refuting', 'inconclusive'}),
+    ):
+        if field in value:
+            if not isinstance(value[field], str) or value[field] not in options:
+                raise ValueError(f'criteria.{field} 不合法')
+            clean[field] = value[field]
+    if node_type != 'attempt' and {'validity', 'outcome'}.intersection(clean):
+        raise ValueError('实验有效性与结论只能记录在 attempt 节点')
+    if (clean.get('validity') in {'invalid', 'unknown'}
+            and (clean.get('outcome') in {'supporting', 'refuting'} or state in {'supported', 'refuted'})):
+        raise ValueError('失效或有效性未知的实验只能保留无结论状态')
+    if clean.get('outcome') in {'supporting', 'refuting'} and clean.get('validity') != 'valid':
+        raise ValueError('支持或反驳结论须明确声明实验有效')
+    if ((clean.get('outcome') == 'supporting' and state == 'refuted')
+            or (clean.get('outcome') == 'refuting' and state == 'supported')
+            or (clean.get('outcome') == 'inconclusive' and state in {'supported', 'refuted'})):
+        raise ValueError('实验结论与节点状态矛盾')
+    return clean
 
 
 def resolve_ref(bb: Any, ref: str, *, asset: bool = False, exploration: bool = False) -> str:
@@ -195,6 +243,11 @@ def execute(bb: Any, name: str, args: dict[str, Any], *, actor: str,
         raise ValueError('新节点不能指定 version')
     key = key or 'exploration-' + uuid.uuid4().hex
     old = existing[0] if existing else {}
+    if old.get('research_model') and node_type != 'goal':
+        raise ValueError('已有机制模型属于目标节点，不能把它改成实验或假设')
+    declared_criteria = None
+    if 'criteria' in args or 'criteria' in old:
+        declared_criteria = criteria(args.get('criteria', old.get('criteria')), node_type=node_type, state=state)
     dimensions = {key: args.get(key, old.get(key, '')) for key in ('identity', 'test_type')}
     if any(not isinstance(v, str) or len(v) > 100 for v in dimensions.values()):
         raise ValueError('identity 与 test_type 须为最多 100 字符的文本')
@@ -203,6 +256,15 @@ def execute(bb: Any, name: str, args: dict[str, Any], *, actor: str,
             'text': text.strip(), 'state': state, 'reason': reason,
             'parent_refs': refs(bb, args.get('parent_refs', old.get('parent_refs', [])), exploration=True),
             'asset_refs': refs(bb, args.get('asset_refs', old.get('asset_refs', [])), asset=True)}
+    if declared_criteria is not None:
+        data['criteria'] = declared_criteria
+    if 'mechanism' in args:
+        if node_type != 'goal':
+            raise ValueError('mechanism 维护在目标节点；实验与假设使用 parent_refs 引用目标')
+        model = mechanism(args['mechanism'])
+        data['mechanism'] = {**old.get('mechanism', {}), **model}
+    if 'mechanism' in data:
+        data['research_model'] = 'archived-v1' if state == 'closed' else 'v1'
     if f'topology:{key}' in data['parent_refs']:
         raise ValueError('探索节点不能引用自身为父节点')
     evidence = args.get('evidence_refs', old.get('evidence_refs', []))

@@ -104,5 +104,38 @@ const StreamText = (() => {
     const previous = target.textContent;
     sync(target, template.content, {skip: previous.length, options: template.content.textContent.startsWith(previous) ? settings(target, animate) : null});
   }
-  return {plain, markdown};
+  function reveal(target) {
+    if (document.hidden) return;
+    function play() {
+      const options = settings(target, true);
+      if (!options || !target.closest("#trace-box")) return;
+      const stagger = parseFloat(getComputedStyle(root).getPropertyValue("--motion-stagger")) || 0;
+      const sentences = new Intl.Segmenter(root.lang || undefined, {granularity: "sentence"});
+      const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      const nodes = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.data.trim() && !node.parentElement.closest("pre,code,table,[hidden]") && !selected(node)) nodes.push(node);
+      }
+      let step = 0;
+      for (const node of nodes) {
+        const parent = node.parentNode;
+        const before = node.nextSibling;
+        node.remove();
+        for (const {segment, index: offset} of sentences.segment(node.data)) {
+          // 长消息的渐显总时长有上限，尾部与最后一段一起出现。
+          const tail = step === 6;
+          append(parent, tail ? node.data.slice(offset) : segment, before, {
+            ...options, delay: step * stagger, fill: "backwards",
+          });
+          if (tail) break;
+          step++;
+        }
+      }
+    }
+    // 虚拟时间线在下一帧挂载新增行。仅对当时已挂载的正文播放一次。
+    if (target.isConnected) play();
+    else requestAnimationFrame(play);
+  }
+  return {plain, markdown, reveal};
 })();

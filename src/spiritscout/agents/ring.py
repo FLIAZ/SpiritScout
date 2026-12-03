@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import hashlib
+import json
 import time
 from typing import Any
 
@@ -34,6 +38,13 @@ class RingLedger:
         self._steer_sequence = 0
         self._instructions: dict[str, dict] = {}
         self._blackboard: Any = None
+        self._instruction_waiters: dict[asyncio.Event, tuple[str, str]] = {}
+        self._discoveries: dict[str, dict[str, dict]] = {}
+        self._stage_handoffs: dict[str, dict] = {}
+        self._guidance_requests: dict[str, dict] = {}
+        self._guidance_waiters: dict[str, asyncio.Event] = {}
+        self._hints: dict[str, list[dict]] = {}
+        self._research_updates: dict[str, dict] = {}
 
     def bind_blackboard(self, blackboard: Any) -> None:
         self._blackboard = blackboard
@@ -48,6 +59,30 @@ class RingLedger:
                     self._steering[record["agent"]] = record
         for record in self._instructions.values():
             self._persist_instruction(record)
+        for row in blackboard.query(BlackboardLayer.TOPOLOGY, limit=-1, data_filter=('kind', 'research_update')):
+            record = row['data']
+            self._research_updates[record['id']] = record
+
+    def record_research_update(self, task_id: str, route_id: str, detail: dict) -> None:
+        """自动传递已有公开说明，不分析语义、不提升为事实，也不触发额外模型调用。"""
+        text = detail.get('text')
+        if not isinstance(text, str) or not text.strip():
+            return
+        material = json.dumps([task_id, route_id, detail.get('turn'), text], ensure_ascii=False)
+        identifier = 'research-' + hashlib.sha256(material.encode()).hexdigest()[:24]
+        if identifier in self._research_updates:
+            return
+        record = {'id': identifier, 'kind': 'research_update', 'task_id': task_id, 'route_id': route_id,
+                  'turn': detail.get('turn'), 'text': text, 'source': 'executor_public_statement',
+                  'assessment': 'unverified', 'ts': time.time()}
+        self._research_updates[identifier] = record
+        if self._blackboard is not None:
+            self._blackboard.write(BlackboardLayer.TOPOLOGY, identifier, record, updated_by='ring')
+
+    def research_updates_for(self, task_ids: list[str]) -> dict[str, dict]:
+        owners = set(task_ids)
+        return {key: copy.deepcopy(row) for key, row in list(self._research_updates.items())
+                if row['task_id'] in owners}
 
     def _persist_instruction(self, record: dict) -> None:
         if self._blackboard is not None:
@@ -106,7 +141,97 @@ class RingLedger:
             self._steering[agent_key] = record
         self._persist_instruction(record)
         self._audit.log("ring.steer", "ring", dict(record))
+        for event, (agent, task) in list(self._instruction_waiters.items()):
+            if agent == agent_key and (not task_id or task == task_id):
+                event.set()
         return record["id"]
+
+    async def wait_for_steering(self, agent_key: str, *, task_id: str,
+                                seen_ids: set[str]) -> None:
+        """等待本任务的新指令；先登记再检查，避免模型返回与等待注册间丢唤醒。"""
+        event = asyncio.Event()
+        self._instruction_waiters[event] = (agent_key, task_id)
+        try:
+            if task_id in self._stage_handoffs or any(row['id'] not in seen_ids for row in
+                    [*self.steerings_for(agent_key, task_id=task_id), *self.hints_for(task_id)]):
+                return
+            await event.wait()
+        finally:
+            self._instruction_waiters.pop(event, None)
+
+    def request_stage_handoff(self, task_id: str, handoff: dict) -> None:
+        """主控要求在工具边界交接，不能中断或重放已发出的动作。"""
+        self._stage_handoffs[task_id] = dict(handoff)
+        self._audit.log('task.handoff_requested', 'master', {'task_id': task_id, **handoff})
+        for event, (_, task) in list(self._instruction_waiters.items()):
+            if task == task_id:
+                event.set()
+        for request in self.guidance_requests_for(task_id):
+            self.finish_guidance(request['id'], error='主控要求阶段交接，当前求助已结束；保留研究现场。')
+
+    def stage_handoff_for(self, task_id: str) -> dict | None:
+        record = self._stage_handoffs.get(task_id)
+        return dict(record) if record is not None else None
+
+    def request_guidance(self, task_id: str, route_id: str, question: str, tried: str,
+                         evidence_refs: list[str], *, agent_key: str = '') -> str:
+        identifier = new_id('guidance')
+        record = {'id': identifier, 'task_id': task_id, 'route_id': route_id, 'question': question,
+                  'tried': tried, 'evidence_refs': list(evidence_refs), 'status': 'pending', 'agent': agent_key}
+        self._guidance_requests[identifier] = record
+        self._audit.log('agent.guidance_requested', agent_key or 'ring', dict(record))
+        return identifier
+
+    def guidance_requests_for(self, task_id: str) -> list[dict]:
+        return [dict(record) for record in list(self._guidance_requests.values())
+                if record['task_id'] == task_id and record['status'] == 'pending']
+
+    def finish_guidance(self, identifier: str, *, hint: str = '', error: str = '') -> bool:
+        record = self._guidance_requests.get(identifier)
+        if record is None or record['status'] != 'pending':
+            return False
+        record.update(status='failed' if error else 'answered', hint=hint, error=error)
+        self._audit.log('master.guidance_answered', 'master', dict(record))
+        event = self._guidance_waiters.get(identifier)
+        if event is not None:
+            event.set()
+        return True
+
+    async def wait_guidance(self, identifier: str) -> dict:
+        event = asyncio.Event()
+        self._guidance_waiters[identifier] = event
+        try:
+            if self._guidance_requests[identifier]['status'] == 'pending':
+                await event.wait()
+            return dict(self._guidance_requests[identifier])
+        except asyncio.CancelledError:
+            self.finish_guidance(identifier, error='执行者已停止等待，求助取消；不重放任何动作。')
+            raise
+        finally:
+            self._guidance_waiters.pop(identifier, None)
+            self._guidance_requests.pop(identifier, None)
+
+    def advise(self, task_id: str, hint: str, rationale: str = '') -> None:
+        record = {'id': new_id('hint'), 'task_id': task_id, 'hint': hint, 'rationale': rationale}
+        self._hints.setdefault(task_id, []).append(record)
+        del self._hints[task_id][:-16]
+        self._audit.log('master.hint', 'master', dict(record))
+        for event, (_, task) in list(self._instruction_waiters.items()):
+            if task == task_id:
+                event.set()
+
+    def hints_for(self, task_id: str) -> list[dict]:
+        return [dict(record) for record in self._hints.get(task_id, [])]
+
+    def record_discovery(self, task_id: str, discovery: dict) -> None:
+        """发现是执行者自报的协同信号，不提升为已验证事实。"""
+        records = self._discoveries.setdefault(task_id, {})
+        records[str(discovery['key'])] = dict(discovery)
+        while len(records) > 16:
+            records.pop(next(iter(records)))
+
+    def discoveries_for(self, task_id: str) -> list[dict]:
+        return [dict(row) for row in self._discoveries.get(task_id, {}).values()]
 
     def steerings_for(self, agent_key: str, *, task_id: str = "") -> list[dict]:
         """公共指令与本任务的未撤回指令同时可见，各路线独立反馈。"""
@@ -156,7 +281,7 @@ class RingLedger:
         if status == "delivered" and previous is not None:
             return True
         feedback = {"task_id": task_id, "route_id": route_id,
-                    "status": status, "detail": detail[:600]}
+                    "status": status, "detail": detail}
         record["feedback"][key] = feedback
         self._persist_instruction(record)
         self._audit.log("ring.steer_feedback", agent_key, {

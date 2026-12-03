@@ -42,6 +42,8 @@ _LOG_ROTATE_BYTES = 10 * 1024 * 1024    # 单日志超限轮转（保留上一�
 background_output: ContextVar[Any] = ContextVar("sandbox_background_output", default=None)
 # 离线回归由可信调用方设置；不暴露为模型工具参数，也不改变普通赛题网络策略。
 offline_execution: ContextVar[bool] = ContextVar("sandbox_offline_execution", default=False)
+# 资料代理仅由宿主工具在本次执行上下文中设置，模型参数不能注入出口环境。
+reference_environment: ContextVar[dict[str, str] | None] = ContextVar("sandbox_reference_proxy", default=None)
 
 class _RotatingLog:
     """写入中按字节轮转，两代有界；stdout/stderr 在同一事件循环共用。"""
@@ -115,7 +117,18 @@ def _project_venv() -> Path | None:
 
 
 def _venv_site_dirs(venv: Path) -> list[str]:
-    return [str(p) for p in sorted(venv.glob("lib/python*/site-packages"))]
+    # 升级时保留的旧包目录不能混入新解释器，否则会选中不兼容的二进制扩展。
+    version = f'{sys.version_info.major}.{sys.version_info.minor}'
+    config = venv / 'pyvenv.cfg'
+    if config.is_file():
+        for line in config.read_text(encoding='utf-8').splitlines():
+            key, _, value = line.partition('=')
+            parts = value.strip().split('.')[:2]
+            if key.strip() in {'version', 'version_info'} and len(parts) == 2 and all(part.isdigit() for part in parts):
+                version = '.'.join(parts)
+                break
+    site = venv / 'lib' / f'python{version}' / 'site-packages'
+    return [str(site)] if site.is_dir() else []
 
 
 def _cuda_devices(root: Path = Path('/dev')) -> list[Path]:
@@ -185,11 +198,17 @@ def _build_argv(workspace: Path, rundir: Path, inner: list[str], *,
         argv += ["--ro-bind", str(venv), str(venv)]
         path_dirs = [str(venv / "bin"), *path_dirs]
         site_dirs = _venv_site_dirs(venv)
+        # 控制面源码在沙箱内不可见；3.15 会把其 editable 路径缺失写入 stderr，
+        # 污染原始输出。只屏蔽本项目的开发安装入口，保留工具依赖的启动配置。
+        for site_dir in site_dirs:
+            for editable in Path(site_dir).glob('__editable__.spiritscout-*.pth'):
+                if editable.is_file() and not editable.is_symlink():
+                    argv += ['--ro-bind', '/dev/null', str(editable)]
     # 整个控制目录不可见，只开放约定的产物目录；同样覆盖位于 /tmp
     # 或主目录之外的工作区，不能仅靠遮蔽 execution.key 保护数据库。
     argv += ["--tmpfs", str(workspace), "--bind", source(rundir), str(rundir)]
     for name in ("attachments", "artifacts", "http-responses", "traffic-ca"):
-        if name == "traffic-ca" and not proxy_env:
+        if name == "traffic-ca" and not (proxy_env or {}).get("SSL_CERT_FILE"):
             continue
         directory = workspace / name
         if directory in (directory_fds or {}) or directory.is_dir():
@@ -320,13 +339,13 @@ async def sandbox_exec(
             timeout = 60.0
     lang = "python" if str(language).lower() == "python" else "shell"
     lightweight = _lightweight_local and _run_mode in (RunMode.CTF, RunMode.AWDP)
-    if lightweight:
-        with contextlib.suppress(TypeError, ValueError):
-            max_output_chars = min(int(max_output_chars), 4000)
     workspace = Path(workspace_root).resolve()
     from spiritscout.traffic.proxy import tool_environment
 
-    proxy_env = await tool_environment(workspace)
+    # 资料通道仅由按需工具内部注入；普通调用始终沿用会话固定出口。
+    proxy_env = reference_environment.get()
+    if proxy_env is None:
+        proxy_env = await tool_environment(workspace)
     with contextlib.ExitStack() as directories:
         try:
             workspace.mkdir(parents=True, exist_ok=True)
@@ -347,7 +366,7 @@ async def sandbox_exec(
                 persistent_tmp = workspace / temporary
                 directory_fds[persistent_tmp] = directories.enter_context(
                     open_directory(workspace, temporary, create=True))
-            if proxy_env:
+            if proxy_env and proxy_env.get("SSL_CERT_FILE"):
                 directory_fds[workspace / "traffic-ca"] = directories.enter_context(
                     open_directory(workspace, Path("traffic-ca")))
         except (OSError, ValueError) as exc:

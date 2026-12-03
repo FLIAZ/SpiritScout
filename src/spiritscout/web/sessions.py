@@ -808,12 +808,10 @@ class SessionManager:
         if not session.project_id:
             return None
         try:
-            if session.mode == RunMode.SRC.value:
-                from spiritscout.resources.store import project_context
+            from spiritscout.resources.store import project_context
 
-                memory = self._resources().project_memory(session.project_id, asset_limit=0, finding_limit=0)
-                return project_context(memory) if memory else None
-            return self._resources().project_memory(session.project_id)
+            memory = self._resources().project_memory(session.project_id, asset_limit=0, finding_limit=0)
+            return project_context(memory) if memory else None
         except (OSError, sqlite3.Error, SpiritScoutError, ValueError) as exc:
             print(f"[spiritscout] 读取项目记忆失败（{session.project_id}）:"
                   f" {exc}", file=sys.stderr)

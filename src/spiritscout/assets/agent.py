@@ -15,8 +15,6 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
-
 from spiritscout.assets.providers import (
     AiqichaProvider,
     FofaProvider,
@@ -31,6 +29,7 @@ from spiritscout.assets.providers.enterprise import effective_enterprise_provide
 from spiritscout.assets.providers.fofa import effective_fofa
 from spiritscout.assets.providers.internal import InternalAssetProvider
 from spiritscout.assets.providers.oneforall import OneForAllProvider
+from spiritscout.assets.reports import CollectedAsset, http_attributes, validation_issue
 from spiritscout.core.models import Authorization, RunMode, Scope
 from spiritscout.gateway import AgentBoundGateway, chat_decision, extract_json
 from spiritscout.gateway.context import DecisionMemory
@@ -40,25 +39,6 @@ from spiritscout.tools.catalog import MCP_PROXY_SCHEMAS, search_mcp_tools
 from spiritscout.tools.invocation import ExecutionScope, current_execution_scope
 from spiritscout.tools.output import command_output
 from spiritscout.tools.spec import ToolKind, ToolResult, ToolSpec
-
-
-class CollectedAsset(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    value: str = Field(min_length=1)
-    asset_type: str = "domain"
-    evidence_ref: str = Field(min_length=1)
-    source: str = ""
-    ip: str = ""
-    cname: str = ""
-    title: str = ""
-    url: str = ""
-    verification_status: str = "unverified"
-    collection_method: str = ""
-    related_domain: str = ""
-    http_status: int | None = Field(default=None, strict=True, ge=100, le=599)
-    response_source: str = ""
-    http_error: str = ""
-
 
 SYSTEM = """你是灵枢资产收集 Agent。读取用户原始目标和项目规则，自主判断组织、域名、URL、IP、
 特殊入口及其关系；选择适用引擎，也可先检查可用程序，再编写 shell/Python 命令或调用 MCP。
@@ -77,7 +57,9 @@ tool、assets、finish 按需填写。一个决策至多执行一个工具；fin
 也不要只在 message 里说发现了多少资产。长命令必须边处理边向 asset_report_file 追加 UTF-8 JSONL，
 每行是一个资产对象（value、asset_type、source、ip、title、url、http_status、http_error、verification_status 等）；
 追加完整换行并 flush，宿主会实时入库；evidence_ref 由宿主填入当前执行标识。报告只包含实际工具观测，
-http_status 填真正收到的 HTTP 响应；网络失败填 http_error，不把代理生成的 502 视为目标存活。
+http_status 填真正收到的 HTTP 响应；http_error 可用字符串或字符串数组，content_type 为响应类型。
+只有核实目标响应来源时才填 response_source=target；代理错误填 session_proxy，不能据 remote_ip=127.0.0.1 推断目标 IP。
+未核实来源的 502 保留为待验证；网络失败填 http_error，不把代理生成的 502 视为目标存活。
 HTTP 存活按收到目标服务有效响应判断，不仅 200/403：重定向、401、404、429、5xx 也说明服务响应，
 但不保证业务可用、资产归属或授权。DNS 解析与 HTTP 响应分开，超时/连接失败是验证失败而不是永久死亡。
 source 填可读来源，不用内部批次 ID。找不到资产也可完成，但必须说明真实证据和不足。
@@ -150,6 +132,8 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
     egress = {"id": "direct", "name": "直连", "exit_ip": "", "verification": "not_measured"}
     egress_stack = AsyncExitStack()
     try:
+        # 代理先于 build_infra 启动，其录制目录依赖批次工作区已经存在。
+        workspace.mkdir(parents=True, exist_ok=True)
         plan_id = config.get("proxy_plan_id", "direct")
         if plan_id != "direct":
             saved_binding = store.setting("session_egress", campaign_id)
@@ -180,25 +164,54 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
         report_path = workspace / "artifacts" / f"asset-reports-{uuid.uuid4().hex}.jsonl"
         report_offset = 0
         report_pending = b""
+        report_line = 0
         stats = {"targets": len(campaign["targets"]), "completed": 0, "candidates": len(seen),
-                 "failed": 0, "skipped": 0, "commands": 0, "assets_revision": 0}
+                 "failed": 0, "skipped": 0, "commands": 0, "assets_revision": 0,
+                 "registration_failed": 0, "registration_pending": 0,
+                 "report_rows": 0, "report_registered": 0, "report_rejected": 0}
         store.update_asset_campaign(campaign_id, stats=stats)
         observations: list[dict[str, Any]] = []
         evidence: set[str] = set()
         tool_evidence: dict[str, dict[str, Any]] = {}
         direct_pending: dict[str, str] = {}
         direct_checked: set[str] = set()
+        registration_pending: dict[str, str] = {}
+        report_feedback: dict[str, dict] = {}
 
         def output(message: str, level: str = "info") -> None:
             store.append_asset_campaign_event(campaign_id, message, level)
 
+        def registration_key(raw, fallback: str) -> str:
+            try:
+                return safe_asset({'asset_type': 'domain', **raw})[0]
+            except (ValueError, TypeError, AttributeError):
+                return fallback
+
+        def rejected(raw, exc: ValueError, ref: str, *, line: int | None = None) -> None:
+            issue = validation_issue(exc)
+            key = registration_key(raw, f'{ref}:line:{line}')
+            registration_pending[key] = issue
+            stats['registration_failed'] += 1
+            stats['registration_pending'] = len(registration_pending)
+            feedback = report_feedback.setdefault(ref, {'registered': 0, 'rejected': 0, 'errors': []})
+            feedback['rejected'] += 1
+            if line is not None:
+                stats['report_rejected'] += 1
+            if len(feedback['errors']) < 3:
+                feedback['errors'].append({'line': line, 'asset_ref': key, 'reason': issue})
+                output(f'资产报告登记失败：第 {line} 行；{issue}' if line is not None else
+                       f'资产登记未完成：{issue}', 'warning')
+            store.update_asset_campaign(campaign_id, stats=stats)
+
         def register(value: str, kind: str, attrs: dict[str, Any], ref: str) -> None:
             nonlocal asset_revision
-            _, _, _, normalized = safe_asset({"value": value, "asset_type": kind})
+            asset_key, _, _, normalized = safe_asset({"value": value, "asset_type": kind})
             value = normalized["value"]
             identity = hashlib.sha256(value.encode()).hexdigest()[:24]
             store.observe({"value": value, "asset_type": kind, "attrs": attrs},
                           f"asset-campaign:{campaign_id}:{report_path.stem}:{ref}:{asset_revision}:{identity}", project_id=campaign["project_id"])
+            registration_pending.pop(asset_key, None)
+            stats['registration_pending'] = len(registration_pending)
             new = value not in seen
             seen.add(value)
             asset_revision += 1
@@ -208,41 +221,29 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
             store.update_asset_campaign(campaign_id, stats=stats)
 
         def register_item(item: CollectedAsset, ref: str, *, report: bool = False, route: dict[str, Any] | None = None) -> None:
-            attrs = item.model_dump(exclude={"value", "asset_type", "evidence_ref"})
-            attrs["campaign_id"] = campaign_id
             observation = tool_evidence.get(ref, {})
             parsed = observation.get("result", {})
             active_observation = report or observation.get("tool") in {"http_probe", "dns_resolve"} or (observation.get("tool") == "asset_collect" and observation.get("arguments", {}).get("brute") is True)
             selected_route = route or (egress if active_observation else
                 {"id": "external", "name": "第三方/被动来源（非本次目标实测）", "exit_ip": ""})
-            attrs.update(egress_id=selected_route["id"], egress_name=selected_route["name"],
-                         exit_ip=selected_route.get("exit_ip", ""))
             observed_target = observation.get("arguments", {}).get("url", "")
             item_host = urlsplit(item.value if "://" in item.value else "//" + item.value).hostname
             observed_host = urlsplit(observed_target).hostname
-            http_evidence_matches = report or observation.get("tool") == "http_probe" and item_host == observed_host
-            observed_status = item.http_status if report else parsed.get("status_code")
-            # 只对结构化命令报告/HTTP 工具证据标注存活，不从 stdout 正则猜状态码。
-            source = item.response_source if report else parsed.get("response_source", "")
+            matches = report or observation.get("tool") == "http_probe" and item_host == observed_host
             failure = item.http_error if report else parsed.get("http_failure")
-            if isinstance(observed_status, int) and not isinstance(observed_status, bool) and 200 <= observed_status <= 599 and http_evidence_matches and not failure and source not in {"session_proxy", "proxy"}:
-                attrs["verification_status"] = "http_responded"
-                attrs["http_status"] = observed_status
-            elif failure and http_evidence_matches:
-                attrs["verification_status"] = "verification_failed"
-                attrs["http_status"] = None
-                attrs["http_error"] = str(failure.get("message") or failure.get("error_type") or "HTTP 请求失败") if isinstance(failure, dict) else str(failure)
+            attrs = http_attributes(item, status=item.http_status if report else parsed.get('status_code'),
+                                    source=item.response_source if report else parsed.get('response_source', ''),
+                                    failure=failure, evidence=matches)
+            attrs.update(campaign_id=campaign_id, egress_id=selected_route['id'],
+                         egress_name=selected_route['name'], exit_ip=selected_route.get('exit_ip', ''))
+            if attrs['verification_status'] == 'verification_failed':
                 probe_url = item.url or (item.value if item.value.startswith(("http://", "https://")) else "")
                 if config.get("direct_fallback") and selected_route["id"] not in {"direct", "external"} and probe_url:
                     direct_pending[probe_url] = ref
-            else:
-                attrs["http_status"] = None
-                if item.verification_status in {"http_responded", "http_verified", "live", "live_verified", "http_live"}:
-                    attrs["verification_status"] = "unverified"
             register(item.value, item.asset_type, attrs, ref)
 
         def drain_reports(ref: str, *, final: bool = False) -> None:
-            nonlocal report_offset, report_pending
+            nonlocal report_offset, report_pending, report_line
             try:
                 fd = os.open(report_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
             except FileNotFoundError:
@@ -260,8 +261,11 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
                     lines = (report_pending + chunk).split(b"\n")
                     report_pending = lines.pop()
                     for line in lines:
+                        report_line += 1
                         if not line.strip():
                             continue
+                        stats['report_rows'] += 1
+                        raw = {}
                         try:
                             if len(line) > 65536:
                                 raise ValueError("单条资产报告超过 64 KiB")
@@ -270,8 +274,10 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
                                 raise ValueError("资产报告必须是 JSON 对象")
                             item = CollectedAsset.model_validate({**raw, "evidence_ref": ref})
                             register_item(item, ref, report=True)
+                            stats['report_registered'] += 1
+                            report_feedback.setdefault(ref, {'registered': 0, 'rejected': 0, 'errors': []})['registered'] += 1
                         except (ValueError, UnicodeDecodeError) as exc:
-                            output(f"资产报告登记失败：{exc}", "warning")
+                            rejected(raw, exc, ref, line=report_line)
                     if len(report_pending) > 65536:
                         raise ValueError("资产报告行过长或缺少换行")
                     if not final:
@@ -279,7 +285,8 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
             finally:
                 os.close(fd)
             if final and report_pending.strip():
-                output("资产报告最后一行未完整写入，未登记；请补全 JSON 和换行。", "warning")
+                stats['report_rows'] += 1
+                rejected({}, ValueError('资产报告最后一行未完整写入；请补全 JSON 和换行'), ref, line=report_line + 1)
                 report_pending = b""
 
         def provider_result(result: ProviderResult, tool: str) -> ToolResult:
@@ -389,8 +396,10 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
                     register_item(item, item.evidence_ref)
                 except ValueError as exc:
                     registration_errors = True
-                    observations.append({"registration_error": str(exc), "asset": raw})
-                    output(f"资产登记未完成：{exc}", "warning")
+                    rejected(raw, exc, 'decision')
+            if registration_errors:
+                feedback = report_feedback.pop('decision')
+                observations.append({'registration_feedback': {**feedback, 'pending': len(registration_pending)}})
             finish = decision.get("finish")
             call = decision.get("tool")
             if finish and call:
@@ -406,6 +415,9 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
                 if not reason:
                     observations.append({"decision_error": "结束时必须说明事实原因"})
                     continue
+                if finish == 'completed' and registration_pending:
+                    reason += f'；仍有 {len(registration_pending)} 项登记失败，未计入已收集资产。'
+                    finish = 'partial'
                 output(reason, "agent")
                 status = {"completed": "completed", "partial": "completed_with_errors", "blocked": "failed"}[finish]
                 stats["completed"] = stats["targets"] if finish == "completed" else 0
@@ -477,14 +489,22 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
                     output(text, channel)
             if result.reuse:
                 output(f"{ref} · 复用已有工具结果：{result.reuse}", "info")
-            output(f"{ref} · 退出码 {result.returncode} · {'执行完成' if result.ok else result.failure_reason()}",
-                   "info" if result.ok else "error")
+            execution_ok = result.ok and result.returncode in (None, 0)
+            result_message = '执行完成' if execution_ok else (result.failure_reason() if not result.ok else
+                             f'命令以退出码 {result.returncode} 结束')
+            output(f"{ref} · 退出码 {result.returncode} · {result_message}", 'info' if execution_ok else 'error')
             if name == "http_probe" and not result.ok and not isinstance(result.parsed.get("status_code"), int) and not result.parsed.get("http_failure"):
                 result.parsed["http_failure"] = {"message": "未获得目标 HTTP 响应（工具执行失败）"}
             observation = {"evidence_ref": ref, "tool": name, "arguments": arguments,
-                           "ok": result.ok, "returncode": result.returncode,
+                           "ok": execution_ok, "returncode": result.returncode,
                            "stdout": result.stdout, "stderr": result.stderr,
                            "error": result.error, "reuse": result.reuse, "result": result.parsed}
+            feedback = report_feedback.pop(ref, None)
+            if feedback:
+                observation['registration_feedback'] = {**feedback, 'pending': len(registration_pending),
+                    'report_file': str(report_path), 'retry': '修正报告字段并重新追加已有记录，无需重做网络收集'}
+                output(f"{ref} · 报告登记 {feedback['registered']} 行，拒绝 {feedback['rejected']} 行；"
+                       f"尚有 {len(registration_pending)} 项待修正", 'warning' if feedback['rejected'] else 'info')
             observations.append(observation)
             evidence.add(ref)
             tool_evidence[ref] = observation
@@ -515,7 +535,7 @@ async def run_collection(manager: Any, campaign: dict[str, Any], running: Any) -
                               direct_ref, route={"id": "direct", "name": "直连复核", "exit_ip": ""})
                 observations.append({"evidence_ref": direct_ref, "tool": "http_probe", "ok": direct.ok,
                                      "result": direct.parsed, "egress": "direct"})
-            stats["failed"] += int(not result.ok)
+            stats["failed"] += int(not execution_ok)
             store.update_asset_campaign(campaign_id, stats=stats)
     finally:
         running.approvals.cancel_all(reason="收集任务收尾")

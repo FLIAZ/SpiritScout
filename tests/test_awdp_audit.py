@@ -238,6 +238,26 @@ class PatchBuilderTests(unittest.TestCase):
 
 
 class ScannerContractTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == 'win32', '验证 POSIX 子进程栈限制')
+    def test_semgrep_stack_compatibility_preserves_finite_limits(self):
+        import resource
+
+        from spiritscout.awdp.scan_worker import _semgrep_stack_limit
+
+        for soft, hard, expected in (
+            (8 * 1024 * 1024, resource.RLIM_INFINITY, (8 * 1024 * 1024, 1_000_000_000)),
+            (resource.RLIM_INFINITY, resource.RLIM_INFINITY, (1_000_000_000, 1_000_000_000)),
+            (8 * 1024 * 1024, 64 * 1024 * 1024, None),
+        ):
+            with self.subTest(soft=soft, hard=hard), \
+                    patch('resource.getrlimit', return_value=(soft, hard)), \
+                    patch('resource.setrlimit') as setter:
+                _semgrep_stack_limit()
+                if expected is None:
+                    setter.assert_not_called()
+                else:
+                    setter.assert_called_once_with(resource.RLIMIT_STACK, expected)
+
     def test_engine_errors_and_timeout_are_not_clean_scan_results(self):
         for timed_out in (False, True):
             with self.subTest(timed_out=timed_out), tempfile.TemporaryDirectory() as tmp:

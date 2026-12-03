@@ -364,6 +364,12 @@ const TopologyLayout = (() => {
       for(const id of intentsByTask.get(taskId)) if(parent && !split.edges.some(e=>e.target===id && !excluded.has(e.source)))
         link(parent,id,'spawns',I18n.t('派发'));
     }
+    for(const [taskId,task] of taskRows) {
+      if(!task.parent_task_id || task.parent_task_id===taskId)continue;
+      const parent=(intentsByTask.get(task.parent_task_id) || [])[0];
+      if(parent)for(const child of intentsByTask.get(taskId) || [])
+        link(parent,child,'spawns',I18n.t('派生子任务'));
+    }
     for(const edge of split.edges) if(known.has(edge.source) && known.has(edge.target)) {
       let kind=edge.kind==='derives' && known.get(edge.source).view_kind==='goal' ? 'spawns' : edge.kind;
       if(kind==='derives') {

@@ -56,7 +56,8 @@ class AssemblyTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(sandbox_available(), '需要现有 Linux/bwrap')
     async def test_initial_and_restored_workdir_match_actual_sandbox_for_all_executors(self):
-        for agent_type, mode, light in ((SingleCTFAgent, RunMode.AWDP, True), (CTFBaseAgent, RunMode.CTF, False)):
+        for agent_type, mode, light in ((SingleCTFAgent, RunMode.AWDP, True), (CTFBaseAgent, RunMode.CTF, False),
+                                       (CTFBaseAgent, RunMode.COMPETITION, False)):
             with self.subTest(executor=agent_type.__name__), tempfile.TemporaryDirectory() as folder:
                 ctx = context(mode, light=light)
                 ctx.blackboard = Blackboard(Path(folder) / 'bb.db')
@@ -92,7 +93,10 @@ class AssemblyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await turn._prepare(''))
                 self.assertEqual(turn.state['messages'][:len(old)], old, '旧检查点升级只追加，不重放工具')
                 self.assertIn(advertised, turn.state['messages'][len(old)]['content'])
-                agent._inv_bootstrap.assert_awaited_once()
+                if mode in (RunMode.CTF, RunMode.COMPETITION):
+                    agent._inv_bootstrap.assert_not_awaited()  # 题面与环境先就绪，实际感知须在列计划之后。
+                else:
+                    agent._inv_bootstrap.assert_awaited_once()
 
     def test_first_request_fits_small_window_with_runtime_state_and_original_contract(self):
         for mode in (RunMode.CTF, RunMode.AWDP):

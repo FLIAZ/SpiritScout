@@ -254,6 +254,69 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             await self.updater.check()
         self.assertEqual(get.call_args.kwargs["headers"]["If-None-Match"], '"tag"')
 
+    async def test_changelog_failure_preserves_discovery_and_manual_retry_repairs_cached_release(self):
+        for failure in (httpx.ConnectError('raw unavailable'), ValueError('oversized'),
+                        (200, b'\xff', {})):
+            with self.subTest(failure=repr(failure)):
+                self.updater.cache = {}
+                replies = [
+                    (200, json.dumps({'tag_name':self.tag,'body':'# fallback','assets':[]}).encode(), {'etag':'release-etag'}),
+                    (200, json.dumps({'object':{'type':'commit','sha':'c'*40}}).encode(), {}),
+                    failure,
+                ]
+                with patch.object(self.updater, '_get', new=AsyncMock(side_effect=replies)):
+                    await self.updater.check(force=True)
+                release = self.updater.cache['release']
+                self.assertEqual(release['tag'], self.tag)
+                self.assertEqual(release['commit'], 'c'*40)
+                self.assertEqual(release['changelog'], '# fallback')
+                self.assertEqual(release['changelog_source'], 'Release 发布说明')
+                self.assertTrue(release['changelog_warning'])
+                self.assertFalse(self.updater.cache['error'])
+                self.assertEqual(read_json(self.updater.root/'release.json')['release'],release)
+                with patch('spiritscout.updates.controller.installation',return_value={
+                        'kind':'package','label':'pip','supported':True}):
+                    status = await self.updater.snapshot(details=True)
+                self.assertTrue(status['available'])
+                self.assertTrue(status['can_update'],'附加日志不可用不阻止已验证版本的更新')
+                with patch.object(self.updater,'_get',new=AsyncMock(side_effect=[
+                        (304,None,{}),(200,b'# restored changelog',{})])) as get:
+                    await self.updater.check(force=True)
+                self.assertEqual(get.await_count,2,'手动检查即使命中版本 ETag 也会重试失败日志')
+                self.assertEqual(get.call_args_list[0].kwargs['headers']['If-None-Match'],'release-etag')
+                self.assertEqual(self.updater.cache['release']['changelog'],'# restored changelog')
+                self.assertNotIn('changelog_warning',self.updater.cache['release'])
+
+    async def test_manual_check_bypasses_recent_failure_but_background_check_retains_backoff(self):
+        self.updater.cache = {'checked_at':time.time(),'error':'previous failure'}
+        with patch.object(self.updater,'_get',new=AsyncMock(return_value=(404,None,{}))) as get:
+            await self.updater.check()
+            get.assert_not_awaited()
+            await self.updater.check(force=True)
+            get.assert_awaited_once()
+        self.assertIsNone(self.updater.cache['release'])
+        self.assertFalse(self.updater.cache['error'])
+
+    async def test_optional_changelog_does_not_relax_release_or_commit_validation(self):
+        for release, ref in (
+            ({'tag_name':'invalid-version'},None),
+            ({'tag_name':self.tag,'prerelease':True},None),
+            ({'tag_name':self.tag,'draft':True},None),
+            ({'tag_name':self.tag},{'type':'commit','sha':'not-a-commit'}),
+        ):
+            with self.subTest(release=release,ref=ref):
+                self.updater.cache={'release':self.release,'checked_at':time.time()}
+                replies=[(200,json.dumps(release).encode(),{})]
+                if ref:
+                    replies.append((200,json.dumps({'object':ref}).encode(),{}))
+                with patch.object(self.updater,'_get',new=AsyncMock(side_effect=replies)):
+                    await self.updater.check(force=True)
+                self.assertEqual(self.updater.cache['release'],self.release,'保留原先已验证的版本')
+                self.assertTrue(self.updater.cache['error'])
+                with patch('spiritscout.updates.controller.installation',return_value={
+                        'kind':'package','label':'pip','supported':True}):
+                    self.assertFalse((await self.updater.snapshot())['can_update'])
+
     async def test_apply_blocks_active_and_never_accepts_arbitrary_commands(self):
         self.manager.list = lambda: [SimpleNamespace(status="running")]
         with (

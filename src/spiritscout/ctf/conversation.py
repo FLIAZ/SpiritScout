@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any
 
 from spiritscout.ctf.contracts import _ToolOutcome
@@ -58,13 +59,23 @@ def _challenge_view(ch: dict[str, Any], *, total_cap: int = 6000) -> dict[str, A
 
 def _model_messages(messages: list[dict[str, Any]], *, initialized: bool) \
         -> list[dict[str, Any]]:
-    """原样回放模型正文、思考与工具调用；仅移除框架内部元数据。
+    """回放模型正文、思考与工具调用；清除内部元数据和旧版自动经验注入。
 
     空正文的工具调用也是有效原生响应，不能合成正文污染缓存前缀。
     嵌套工具参数必须脱离持久状态，防止适配器修改历史。
     """
-    return copy.deepcopy([{k: v for k, v in message.items() if not k.startswith("_")}
-                          for message in messages])
+    result = []
+    for index, message in enumerate(messages):
+        projected = copy.deepcopy({k: v for k, v in message.items() if not k.startswith('_')})
+        if index == 1 and message.get('role') == 'user' and not message.get('_experience_projection_v2'):
+            content = projected.get('content')
+            if isinstance(content, str):
+                # 旧检查点中的自动经验未经本次筛选；只移除该注入块，原始历史和工具证据不变。
+                projected['content'] = re.sub(r'(?m)^## 实战经验[^\n]*\n.*?(?=^## |\Z)', '',
+                                              content, flags=re.DOTALL)
+        result.append(projected)
+    return result
+
 
 
 def _complete_tool_history(messages: Any) -> bool:

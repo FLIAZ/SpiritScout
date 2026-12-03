@@ -18,6 +18,18 @@ MAX_FILES = 4096
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 
 
+def _semgrep_stack_limit() -> None:
+    """仅在扫描子进程中修正 3.15 的无符号无限栈表示，保留既有有限上限。"""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    if hard == resource.RLIM_INFINITY:
+        # Semgrep 1.180 将 hard / 3 当作有限候选。旧 Python 的无限值为 -1，
+        # 其最大有效候选实际是当前软上限的 100 倍或 1GB；只在子进程复现它。
+        ceiling = max(1_000_000_000, soft * 100 if soft != resource.RLIM_INFINITY else 0)
+        resource.setrlimit(resource.RLIMIT_STACK, (ceiling if soft == resource.RLIM_INFINITY else soft, ceiling))
+
+
 def _save(path: Path, value) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
 
@@ -110,7 +122,9 @@ def run(args: dict) -> dict:
     with raw_path.open('wb') as output, (directory / 'stderr.log').open('wb') as errors:
         try:
             process = subprocess.run(command, cwd=directory, env=environment, stdout=output,
-                stderr=errors, timeout=args['timeout'], check=False)
+                stderr=errors, timeout=args['timeout'], check=False,
+                **({'preexec_fn': _semgrep_stack_limit}
+                   if sys.platform != 'win32' and sys.version_info >= (3, 15) else {}))
             returncode = process.returncode
         except subprocess.TimeoutExpired:
             timed_out, returncode = True, -1
