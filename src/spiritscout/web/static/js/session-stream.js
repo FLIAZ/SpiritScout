@@ -26,7 +26,7 @@ function startStreams(rebuild = true) {
         received = lid;
       }
       SessionHistory.enqueue(e, lid, sessionId);
-      if (/^(?:agent\.(?:discovery|progress|tool_result)|task\.|decision\.|vuln\.|flag\.|platform\.|system\.|model\.call)/.test(e.type || "")) scheduleStateRefresh();
+      if (/^(?:agent\.(?:discovery|progress|tool_result|plan_updated)|task\.|decision\.|vuln\.|flag\.|platform\.|system\.|model\.call)/.test(e.type || "")) scheduleStateRefresh();
     } catch {}
   });
   es.addEventListener("done", async () => {

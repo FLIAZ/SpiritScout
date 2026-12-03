@@ -51,6 +51,24 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.bb.aclose)
         self.journal = ExecutionJournal(self.bb, self.root, "run-old")
 
+    async def test_completed_cursor_retains_slow_task_and_pages_equal_timestamps(self):
+        self.journal.begin('slow', 'echo', 'slow', 'safe', scope=ExecutionScope(task_id='slow-task'))
+        for index in range(505):
+            identifier = f'fast-{index:04d}'
+            self.journal.begin(identifier, 'echo', identifier, 'safe', scope=ExecutionScope(task_id='fast-task'))
+            self.journal.transition(identifier, 'succeeded')
+        with self.bb.transaction() as conn:
+            conn.execute('UPDATE tool_invocations SET updated_at=10 WHERE task_id=?', ('fast-task',))
+        first = self.journal.completed_after((0, ''), ['fast-task'])
+        self.assertEqual(len(first), 500)
+        second = self.journal.completed_after((first[-1]['updated_at'], first[-1]['invocation_id']), ['fast-task'])
+        self.assertEqual(len(second), 5)
+        self.journal.transition('slow', 'succeeded', result=ToolResult(tool='echo', ok=True, stdout='finished'))
+        self.assertNotIn('slow', [row['invocation_id'] for row in self.journal.list_recent(500)])
+        completed = self.journal.completed_after((10, second[-1]['invocation_id']), ['slow-task'])
+        self.assertEqual([row['invocation_id'] for row in completed], ['slow'])
+        self.assertEqual(self.journal.invocation('slow')['task_id'], 'slow-task')
+
     async def test_concurrent_scope_and_encrypted_parameters_are_isolated(self) -> None:
         registry = ToolRegistry(LocalExecutor(), journal=self.journal)
         registry.register(ToolSpec(name="echo", kind=ToolKind.CLI,
@@ -172,7 +190,7 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
             observed.append(state)
             return {**state, 'continue_iteration': False, 'stop_reason': '本轮只核对恢复状态'}
 
-        master._run_segment = segment
+        master._run_investigation = segment
         await master.run(Authorization(auth_id='new-auth', mode=RunMode.CTF,
                                       scope=Scope(local_analysis=True)), 'local://fixture')
         restored = observed[0]
@@ -250,7 +268,7 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         summary = await master.run(Authorization(auth_id="local", mode=RunMode.CTF,
                                                 scope=Scope(local_analysis=True)), "local://fixture")
         saved = self.journal.latest_checkpoint("master", "master")
-        self.assertEqual(saved["phase"], "after_review")
+        self.assertEqual(saved["phase"], "investigation_finished")
         self.assertEqual(len(saved["state"]["tasks_dispatched"]), 1)
         self.assertEqual(saved["state"]["round_views"], summary["round_views"])
         invocation = self.journal.list_recent()[0]
@@ -263,7 +281,7 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(route["state"]["result"]["note"], "local-evidence\n")
         planning = self.journal.planning_context(read_recovery_view(self.root / "bb.db"))
         self.assertEqual(planning["mode"], "checkpoint_replan")
-        self.assertEqual(planning["checkpoint"]["phase"], "after_review")
+        self.assertEqual(planning["checkpoint"]["phase"], "investigation_finished")
         self.assertEqual(planning["checkpoint"]["nodes"][0]["status"], "done")
         self.assertNotIn("local-evidence", json.dumps(planning))
 
@@ -588,3 +606,116 @@ class RecoveryApiTests(unittest.TestCase):
                 self.assertEqual(journal.list_recent()[0]["execution_status"], "running")
             finally:
                 bb.close()
+
+
+class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    async def test_claim_revision_stale_settlement_and_restart_do_not_replay(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bb = Blackboard(Path(folder) / 'bb.db')
+            self.addCleanup(bb.close)
+            journal = ExecutionJournal(bb, Path(folder), 'owner')
+            bb.write(BlackboardLayer.TASK_STATE, 'task', {'task': {'status': 'pending'}})
+            self.assertFalse(journal.claim_task('task', 'stale', 0))
+            self.assertTrue(journal.claim_task('task', 'current', 1))
+            self.assertFalse(journal.claim_task('task', 'duplicate', 1))
+            with self.assertRaises(ConfigurationError):
+                journal.settle_task('task', 'stale', 'task_state:task')
+            journal.settle_task('task', 'current', 'task_state:task')
+            reopened = ExecutionJournal(bb, Path(folder), 'next-run')
+            self.assertFalse(reopened.claim_task('task', 'restart', 1))
+            with self.assertRaises(ConfigurationError):
+                reopened.settle_task('task', 'current', 'task_state:task')
+
+    async def test_cancel_waits_for_cleanup_and_prestart_cancel_leaves_no_pending_task(self):
+        from spiritscout.agents.execution import TaskRuntime
+        from spiritscout.core.models import Task
+
+        runtime = TaskRuntime()
+        started, release = asyncio.Event(), asyncio.Event()
+        task = Task(task_id='child', task_type='ctf_solve', agent_type=AgentType.CTF_WEB, target='')
+
+        async def runner():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+
+        job = runtime.launch(task, runner)
+        await started.wait()
+        cleanup = asyncio.create_task(runtime.cancel(task.task_id))
+        await asyncio.sleep(0)
+        self.assertFalse(cleanup.done())
+        release.set()
+        await cleanup
+        self.assertTrue(job.cancelled())
+        with self.assertRaises(Exception):
+            runtime.launch(task, runner)
+        other = task.model_copy(update={'task_id': 'not-started', 'status': TaskStatus.PENDING})
+        job = runtime.launch(other, runner)
+        await runtime.cancel(other.task_id)
+        self.assertTrue(job.cancelled())
+        self.assertEqual(other.status, TaskStatus.CANCELLED)
+        await runtime.close()
+
+    async def test_close_collects_failure_only_after_all_owned_cleanup_finishes(self):
+        from spiritscout.agents.execution import TaskRuntime
+        from spiritscout.core.models import Task
+
+        runtime = TaskRuntime()
+        started, release = asyncio.Event(), asyncio.Event()
+        template = Task(task_id='failure', task_type='ctf_solve', agent_type=AgentType.CTF_WEB, target='')
+
+        async def fail():
+            raise ValueError('unobserved failure')
+
+        async def slow():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+
+        runtime.launch(template, fail)
+        runtime.launch(template.model_copy(update={'task_id': 'slow'}), slow)
+        await started.wait()
+        close = asyncio.create_task(runtime.close())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertFalse(close.done())
+        release.set()
+        with self.assertRaises(ValueError):
+            await close
+        self.assertTrue(all(job.done() for job in runtime._jobs.values()))
+
+
+class RuntimeManifestTests(unittest.TestCase):
+    def test_content_and_config_identity_ignore_secrets_and_freeze_loaded_snapshot(self):
+        from spiritscout.config.settings import ModelEntry, SystemConfig
+        from spiritscout.core.runtime_manifest import (
+            build_runtime_manifest,
+            source_digest,
+        )
+
+        cfg = SystemConfig()
+        model = ModelEntry(model='mock', api_key='one-secret')
+        before = build_runtime_manifest(cfg, [model], mode='ctf')
+        after = build_runtime_manifest(cfg, [model.model_copy(update={'api_key': 'two-secret'})], mode='ctf')
+        self.assertEqual(before, after)
+        self.assertNotIn('secret', json.dumps(before))
+        from spiritscout.gateway.usage import UsageLedger
+
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = UsageLedger(Path(folder) / 'usage.db')
+            ledger.append({'ts': 1, 'call_id': 'manifest-call', 'tokens': 1,
+                           'runtime_manifest_id': before['manifest_id']})
+            self.assertEqual(ledger.read()['call_series'][0]['runtime_manifest_id'], before['manifest_id'])
+        changed = build_runtime_manifest(cfg, [model.model_copy(update={'max_output_tokens': 333})], mode='ctf')
+        self.assertNotEqual(before['config_digest'], changed['config_digest'])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'fixture.py'
+            path.write_text('old')
+            first = source_digest(Path(folder))
+            path.write_text('new')
+            self.assertNotEqual(first, source_digest(Path(folder)))
+            self.assertEqual(before, build_runtime_manifest(cfg, [model], mode='ctf'))

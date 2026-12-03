@@ -19,7 +19,7 @@ from spiritscout.ctf.agents import _http_observation, _obs_text
 from spiritscout.policy.scope import ScopeGuard
 from spiritscout.tools.builtin import BUILTIN_SPECS, http_probe
 from spiritscout.tools.http_responses import SPEC as HTTP_READ_SPEC
-from spiritscout.tools.http_responses import http_response_read
+from spiritscout.tools.http_responses import http_response_read, model_preview
 from spiritscout.tools.invocation import InvocationContext, current_invocation
 from spiritscout.tools.registry import ToolRegistry
 from spiritscout.tools.sandbox import sandbox_available, sandbox_exec
@@ -53,14 +53,15 @@ class HTTPResponseTests(unittest.IsolatedAsyncioTestCase):
                 if path == b'/invalid':
                     payload = b'const marker="\xff\xc0\xa0";'
                 extra = ''
-                if path == b'/gzip':
+                if path in (b'/gzip', b'/head-gzip'):
                     payload = gzip.compress(payload)
                     extra = 'Content-Encoding: gzip\r\n'
                 status = '206 Partial Content' if path == b'/partial' else '200 OK'
                 if path == b'/partial':
                     extra = f'Content-Range: bytes 0-{len(payload)-1}/{len(payload)+1000}\r\n'
+                body = b'' if request.startswith(b'HEAD ') else payload
                 writer.write((f'HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n'
-                              f'{extra}Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n').encode() + payload)
+                              f'{extra}Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n').encode() + body)
                 await writer.drain()
             finally:
                 writer.close()
@@ -86,6 +87,15 @@ class HTTPResponseTests(unittest.IsolatedAsyncioTestCase):
         result = await http_response_read(workspace_root=str(self.root), body_ref=ref, **kwargs)
         self.assertTrue(result.ok, result.error)
         return json.loads(result.stdout)
+
+    async def test_head_compression_headers_do_not_require_a_body(self):
+        result = await self.fetch('/head-gzip', method='HEAD')
+        self.assertTrue(result.ok, result.error)
+        data = result.parsed
+        self.assertEqual(data['status_code'], 200)
+        self.assertEqual(data['headers']['content-encoding'], 'gzip')
+        self.assertEqual(data['saved_body_bytes'], 0)
+        self.assertTrue(data['download_complete'])
 
     async def test_empty_transport_errors_keep_type_phase_and_execution_uncertainty(self):
         for error, phase, state in (
@@ -182,7 +192,7 @@ class HTTPResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body_path.with_name('body.bin').read_bytes(), self.source.encode())
         self.assertEqual(info['body_sha256'], hashlib.sha256(self.source.encode()).hexdigest())
         observation = _http_observation('GET /gzip', result, self.base + '/gzip', [])
-        self.assertLess(len(_obs_text(observation)), 5000)
+        self.assertEqual(observation['excerpt'], result.stdout, '不能将已有 HTTP 结果二次裁成更小头尾窗')
         found = await self.read(info['body_ref'], mode='search', query='answer=[17,29,255]')
         self.assertIn('answer=[17,29,255]', found['matches'][0]['text'])
         self.assertEqual(found['source_invocation_id'], 'inv-http-fixture')
@@ -201,6 +211,16 @@ class HTTPResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(obs['preview_truncated'])
         self.assertIn('body_ref=', _obs_text(obs))
         self.assertIn(self.short, _obs_text(obs))
+
+    async def test_medium_response_keeps_middle_in_both_model_adapters(self):
+        self.short = '<html>' + 'A' * 4000 + '<!--MIDDLE-EVIDENCE-->' + 'Z' * 4000 + '</html>'
+        result = await self.fetch('/short')
+        self.assertFalse(result.parsed['preview_truncated'])
+        obs = _http_observation('GET /short', result, self.base + '/short', [])
+        self.assertFalse(obs['preview_truncated'])
+        self.assertEqual(obs['excerpt'], self.short)
+        self.assertIn(self.short, model_preview(result))
+        self.assertEqual(self.requests, 1)
 
     async def test_download_cap_is_explicit_and_independent_of_preview(self):
         result = await self.fetch('/gzip', http_max_body_bytes=128)

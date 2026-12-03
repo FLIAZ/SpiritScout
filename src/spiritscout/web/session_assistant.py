@@ -223,7 +223,7 @@ def _routed_competition_rules_yaml(contest_type: str, mission: str) -> str:
 
 
 async def _llm_extract_platform(cfg: SystemConfig, models: list[ModelEntry],
-                                mission: str, audit: AuditLogger
+                                mission: str, audit: AuditLogger, *, access_plan: dict | None = None
                                 ) -> dict[str, Any] | None:
     """平台档案抽取：任务文本若描述了托管平台（跑分/CTF）的 API 文档
     （接口清单/字段/凭证/限额），把它机械转录为可执行的平台档案 JSON。
@@ -247,6 +247,8 @@ async def _llm_extract_platform(cfg: SystemConfig, models: list[ModelEntry],
                 "转录纪律：只抄写文档中出现过的事实（URL、方法、字段名、"
                 "占位值、凭证原值），不得发明文档未出现的接口或字段；"
                 "接口用不到的就不写；没有把握的字段宁可省略。"
+                "同时用 access_method: cli|browser|http|unknown 表明用户指定的平台接入方式。"
+                "明确要求官方 CLI 或浏览器时如实返回该方式，不把 CLI 命令猜译成 HTTP 接口。"
                 "ROLE: platform_extractor")},
              {"role": "user", "content": json.dumps({
                  "mission": mission[:16000],
@@ -295,6 +297,14 @@ async def _llm_extract_platform(cfg: SystemConfig, models: list[ModelEntry],
     except Exception:  # noqa: BLE001 —— 应答不可解析按「无平台」处理
         data = None
     raw = (data or {}).get("platform") if isinstance(data, dict) else None
+    if access_plan is not None and isinstance(data, dict):
+        method = data.get('access_method')
+        if method in {'cli', 'browser', 'http', 'unknown'}:
+            access_plan['method'] = method
+            audit.log('decision.change', 'platform_extractor', {
+                'action': 'platform_access_selected', 'method': method})
+    if isinstance(data, dict) and data.get('access_method') in {'cli', 'browser'}:
+        return None
     if not isinstance(raw, dict) or not raw:
         audit.log("decision.change", "platform_extractor", {
             "action": "platform_not_found",
@@ -576,6 +586,9 @@ def _session_run_facts(session) -> str | None:
         "dag_nodes": [{"title": node.get("title"), "status": node.get("status")}
                       for node in run.get("dag_nodes", []) if isinstance(node, dict)],
     }
+    if run.get('execution_style') == 'continuous':
+        facts.pop('rounds_executed', None)
+        facts['execution_style'] = 'continuous'
     try:
         flags = json.loads(
             (session.workspace / "flags.json").read_text(encoding="utf-8"))

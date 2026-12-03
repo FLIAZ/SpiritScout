@@ -48,7 +48,8 @@ const ConsoleNotify = (() => {
       let raised = 0, overflow = 0;
       for (const item of fresh) {
         seen.add(item.id);
-        if (!enabled() || (doc.visibilityState === "visible" && isCurrent(item.session_id))) continue;
+        const outcome = ["flag_found", "vulnerability_confirmed"].includes(item.type);
+        if (!enabled() || (!outcome && doc.visibilityState === "visible" && isCurrent(item.session_id))) continue;
         if (raised >= 3) { overflow++; continue; }
         raise(item); raised++;
       }

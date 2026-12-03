@@ -42,6 +42,7 @@ class CacheEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         from spiritscout.gateway.context import (
             EVIDENCE_REUSE_GUIDANCE,
             EXECUTION_DATA_GUIDANCE,
+            EXPERIMENT_VALIDITY_GUIDANCE,
             FAILURE_ATTRIBUTION_GUIDANCE,
             ensure_execution_data_guidance,
         )
@@ -53,10 +54,11 @@ class CacheEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         gateway = SimpleNamespace(config=SimpleNamespace(lightweight_local=False))
         for _ in range(4):
             ensure_execution_data_guidance(state, gateway)
-        self.assertEqual(state['messages'][:-3], original)
-        self.assertEqual([m['content'] for m in state['messages'][-3:]],
-                         [EXECUTION_DATA_GUIDANCE, FAILURE_ATTRIBUTION_GUIDANCE, EVIDENCE_REUSE_GUIDANCE])
-        self.assertTrue(all(m['_context_contract'] for m in state['messages'][-3:]))
+        self.assertEqual(state['messages'][:len(original)], original)
+        appended = state['messages'][len(original):]
+        self.assertEqual([m['content'] for m in appended], [EXECUTION_DATA_GUIDANCE,
+                         FAILURE_ATTRIBUTION_GUIDANCE, EXPERIMENT_VALIDITY_GUIDANCE, EVIDENCE_REUSE_GUIDANCE])
+        self.assertTrue(all(m['_context_contract'] for m in appended))
         self.assertLess(len(FAILURE_ATTRIBUTION_GUIDANCE), 350)
         self.assertLess(len(EXECUTION_DATA_GUIDANCE), 360)
         local = {'messages': copy.deepcopy(original)}
@@ -102,6 +104,7 @@ class CacheEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         from spiritscout.gateway.context import (
             EVIDENCE_REUSE_GUIDANCE,
             EXECUTION_DATA_GUIDANCE,
+            EXPERIMENT_VALIDITY_GUIDANCE,
             FAILURE_ATTRIBUTION_GUIDANCE,
             ensure_execution_data_guidance,
         )
@@ -115,9 +118,9 @@ class CacheEfficiencyTests(unittest.IsolatedAsyncioTestCase):
                  'execution_data_guidance_v1': True}
         prefix = copy.deepcopy(state['messages'])
         ensure_execution_data_guidance(state, gateway)
-        self.assertEqual(state['messages'][:-2], prefix)
-        self.assertEqual(state['messages'][-2]['content'], FAILURE_ATTRIBUTION_GUIDANCE)
-        self.assertEqual(state['messages'][-1]['content'], EVIDENCE_REUSE_GUIDANCE)
+        self.assertEqual(state['messages'][:len(prefix)], prefix)
+        self.assertEqual([m['content'] for m in state['messages'][len(prefix):]],
+                         [FAILURE_ATTRIBUTION_GUIDANCE, EXPERIMENT_VALIDITY_GUIDANCE, EVIDENCE_REUSE_GUIDANCE])
         once = copy.deepcopy(state)
         ensure_execution_data_guidance(state, gateway)
         self.assertEqual(state, once)

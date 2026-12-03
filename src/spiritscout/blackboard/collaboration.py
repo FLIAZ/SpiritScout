@@ -37,6 +37,7 @@ def overview(bb: Any, task_id: str = "", offset: int = 0) -> dict[str, Any]:
     messages = [row for row in messages if not task_id or row["data"]["to_task"] == task_id]
     return {
         "tasks": [{"task_id": row["record_id"],
+                   "parent_task_id": row["data"].get("task", {}).get("payload", {}).get("parent_task_id", ""),
                    "agent_id": row["updated_by"],
                    "status": row["data"].get("task", {}).get("status"),
                    "goal": row["data"].get("task", {}).get("payload", {}).get("node_title", ""),

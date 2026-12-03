@@ -32,8 +32,8 @@ case "$install_system" in
 esac
 
 check_python() {
-  "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' ||
-    fail "需要可用的 Python 3.11+：$1。新建环境可用 SPIRITSCOUT_PYTHON 指定解释器。"
+  "$1" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 16) else 1)' ||
+    fail "需要可用的 Python 3.11–3.15：$1。新建环境可用 SPIRITSCOUT_PYTHON 指定解释器。"
 }
 
 echo "[1/3] 准备虚拟环境"
@@ -50,6 +50,21 @@ fi
 check_python .venv/bin/python
 .venv/bin/python -c 'import sys; from pathlib import Path; sys.exit(sys.prefix == sys.base_prefix or Path(sys.prefix).resolve() != Path(".venv").resolve())' ||
   fail ".venv/bin/python 没有使用项目虚拟环境。请先备份并修复 .venv，再重试。"
+# 系统升级会使未固定小版本的 python3 链接漂移；保留旧包目录，重新初始化当前解释器。
+if ! .venv/bin/python - <<'PY'
+import sys
+from pathlib import Path
+
+config = dict(line.split('=', 1) for line in Path('.venv/pyvenv.cfg').read_text().splitlines() if '=' in line)
+version = next((value.strip() for key, value in config.items() if key.strip() in {'version', 'version_info'}), '')
+raise SystemExit(0 if version.split('.')[:2] == [str(item) for item in sys.version_info[:2]] else 1)
+PY
+then
+  echo "检测到 .venv 的 Python 小版本已变化，保留旧包目录并重新安装当前版本依赖"
+  install_base_python=$(.venv/bin/python -c 'import sys; print(sys._base_executable)')
+  "$install_base_python" -m venv --upgrade .venv ||
+    fail "无法更新 .venv 的解释器；旧包目录保留，请检查上方错误后重试。"
+fi
 if ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
   .venv/bin/python -m ensurepip --upgrade ||
     fail "无法为 .venv 安装 pip。请补齐对应 Python 的 venv/ensurepip 组件，再重试。"

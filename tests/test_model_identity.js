@@ -67,4 +67,58 @@ assert.equal(display('deepseek-flash'),'deepseek-flash');
 assert.equal(display('deepseek-flash','deepseek'),'deepseek / deepseek-flash');
 for(const legacy of ['@legacy-model','@!!!','@'+Buffer.from('{"not":"a pair"}').toString('base64url')])assert.equal(display(legacy),legacy);
 console.log('model labels: existing encoded IDs, Unicode, same-name providers, legacy names and malformed IDs passed');
-rendering().catch(error=>{console.error(error);process.exitCode=1;});
+async function providerProtocols() {
+  const html=fs.readFileSync('src/spiritscout/web/static/index.html','utf8');
+  const options=html.match(/<select id="p-type">([\s\S]*?)<\/select>/)[1];
+  assert.match(options,/value="responses"/);
+  assert.doesNotMatch(options,/value="ollama"/);
+  const originalLoadModels=ctx.loadModels;
+  const saved=[];
+  ctx.ProviderAccounts.fill=()=>{};
+  ctx.ProviderAccounts.fields=()=>({billing_scheme:'manual'});
+  ctx.loadModels=()=>{};
+  ctx.loadPresets=async()=>[];
+  ctx.renderPanel=()=>{};
+  $('#p-dlg').close=()=>{};
+  ctx.api=async(url,options)=>{saved.push({url,method:options.method,body:JSON.parse(options.body)});return {};};
+  for (const [provider,api_format,selection] of [
+    ['openai_compatible','auto','openai_compatible'],
+    ['openai_compatible','responses','responses'],
+    ['anthropic_compatible','auto','anthropic_compatible'],
+    ['openai_compatible','anthropic_messages','anthropic_compatible'],
+    ['anthropic_compatible','chat_completions','openai_compatible'],
+  ]) {
+    ctx.S.providers=[{name:'fixture',provider,api_format,base_url:'http://localhost/v1'}];
+    ctx.providerEdit('fixture');
+    assert.equal($('#p-type').value,selection,'编辑必须回填实际协议');
+    await Promise.resolve();
+  }
+  for (const [selection,provider,api_format] of [
+    ['responses','openai_compatible','responses'],
+    ['openai_compatible','openai_compatible','chat_completions'],
+    ['anthropic_compatible','anthropic_compatible','anthropic_messages'],
+  ]) {
+    for (const editing of [false,true]) {
+      ctx.S.pedit=editing?'fixture':null;
+      ctx.S.providers=[{name:'fixture',provider:'openai_compatible',api_format:'auto'}];
+      $('#p-name').value='fixture';$('#p-baseurl').value='http://localhost/v1';
+      $('#p-keyval').value='';$('#p-type').value=selection;
+      await $('#p-save').onclick();
+      const request=saved.at(-1);
+      assert.equal(request.method,editing?'PUT':'POST');
+      assert.equal(request.body.provider,provider);
+      assert.equal(request.body.api_format,api_format,'保存必须使用当前选择，不能沿用 auto');
+      assert.equal(request.body.base_url,'http://localhost/v1');
+      ctx.S.providers=[request.body];
+      ctx.providerEdit('fixture');
+      assert.equal($('#p-type').value,selection,'保存后重新编辑应保持协议');
+      await Promise.resolve();
+    }
+  }
+  await ctx.providerAdd();
+  assert.equal($('#p-type').value,'openai_compatible','新增应清除上次协议选择');
+  ctx.loadModels=originalLoadModels;
+  assert.deepEqual(errors,[]);
+  console.log('provider protocols: menu, explicit formats, edit round trips, create/update and defaults passed');
+}
+rendering().then(providerProtocols).catch(error=>{console.error(error);process.exitCode=1;});

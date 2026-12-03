@@ -14,7 +14,7 @@ const ConsolePolling = (() => {
       if (isSession() && (force || time - lastState >= stateInterval)) {
         lastState = time; invoke(refreshState);
       }
-      if (refreshNotify && (force || time - lastNotify >= (visible ? 15000 : 30000))) {
+      if (refreshNotify && (force || time - lastNotify >= 5000)) {
         lastNotify = time; invoke(refreshNotify);
       }
       timer = later(() => tick(), visible ? 1000 : 5000);

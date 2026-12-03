@@ -71,6 +71,7 @@ class ToolRegistry:
         self.attempts = attempts or AttemptLedger()
         self._generation = 0
         self._mutations = 0
+        self._write_gates: dict[str, asyncio.Lock] = {}
         self._specs: dict[str, ToolSpec] = {}
         self._builtins: dict[str, BuiltinFn] = {}
 
@@ -151,8 +152,27 @@ class ToolRegistry:
                                                         if environment_id else scope))
                 registered = True
             async def perform() -> ToolResult:
-                result = await self._call(name, params, transition=transition,
-                                          preauthorized=reusable, **builtin_ctx)
+                # 按模型已有的行为声明协调同一可变现场，不猜命令或 URL 的风险。
+                shared_write = params.get(spec.action_param) in {
+                    ActionCategory.INTRUSIVE_WRITE.value, ActionCategory.DELETE_FILES.value,
+                    ActionCategory.WEBSHELL_UPLOAD.value, ActionCategory.CONTAINER_ESCAPE.value,
+                    ActionCategory.REVERSE_SHELL.value}
+                resource = environment_id or (scope.environment_id if scope else '') or str(builtin_ctx.get('workspace_root') or '')
+                gate = self._write_gates.setdefault(resource, asyncio.Lock()) if shared_write and resource else None
+
+                async def invoke():
+                    context = {**builtin_ctx}
+                    if name == 'shell_start' and gate is not None:
+                        # 后台作业持有实际执行期的锁，不能在返回作业 ID 时提前释放。
+                        context['_shared_write_gate'] = gate
+                    return await self._call(name, params, transition=transition,
+                                            preauthorized=reusable, **context)
+
+                if gate is not None and name != 'shell_start':
+                    async with gate:
+                        result = await invoke()
+                else:
+                    result = await invoke()
                 if result.invocation_id and result.invocation_id != invocation_id:
                     result.source_invocation_id = result.source_invocation_id or result.invocation_id
                 result.invocation_id = invocation_id

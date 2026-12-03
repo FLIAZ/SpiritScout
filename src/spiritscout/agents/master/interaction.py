@@ -159,7 +159,9 @@ class MasterInteraction:
                 "回答进度类问题以它为准，不要凭任务书或臆测说「刚开始」之类的话。"
                 "reply 用简洁的中文直接"
                 "回答用户：确认收到指导意见、回答疑问、简述当前态势与下一步"
-                "打算。需要子 Agent 调整方向或分析新上传的附件时，同时在 "
+                "打算。尚无执行者完成回执时只说明已转达或等待处理，不声称操作已停止、已执行或已调整完成。"
+                "用户限制尝试次数、要求停止或更换目标时，指导必须说明当前进程和脚本内部重试也需核对，"
+                "一条命令可能包含多次尝试；不得仅复述意图而忽略实际参数。需要子 Agent 调整方向或分析新上传的附件时，同时在 "
                 "steering 里给出建议（agent 必须取自 agents 列表，hint 一句话，"
                 "涉及附件写明文件路径，子 Agent 可直接读取；hint 会随会话页"
                 "展示给用户——用平实中文，不用 HAR、PoC 这类行话缩写）；"
@@ -169,15 +171,19 @@ class MasterInteraction:
                 "确需替代时用 supersedes 指定 steering_status 中的旧指令 ID。"
                 "返回 JSON：{\"reply\": str, "
                 "\"steering\": [{\"agent\": str, \"task_id\": str, \"broadcast\": bool, \"hint\": str, "
-                "\"rationale\": str}]}"),
+                "\"rationale\": str, \"supersedes\": [被明确替代的旧指令ID]}]}"),
         }
         input_feed = list(getattr(self.ctx, "extra", {}).get("user_inbox", []))
+        from spiritscout.gateway.reply_stream import ReplyStream
+
+        stream = ReplyStream(self.ctx.audit, self.agent_id)
+        stream_status = "failed"
         try:
             resp = await chat_decision(
                 self.ctx.gateway,
                 decision_messages(self._system_prompt() + "\nROLE: user_chat", payload, 16000),
                 memory=decision_memory(self, "user_chat"), audit=self.ctx.audit, actor=self.agent_id,
-                task_type="meta_planning", response_format="json",
+                task_type="meta_planning", response_format="json", on_delta=stream,
                 reasoning_effort="low",   # 对话应答要快，不与重推理抢档
             )
             if any(item not in input_feed for item in getattr(self.ctx, "extra", {}).get("user_inbox", [])):
@@ -197,12 +203,15 @@ class MasterInteraction:
             control_result = await self._apply_scanner_control(data)
             if control_result is not None and not control_result['ok']:
                 raise ValueError(control_result['error'])
+            stream_status = "complete"
             return reply, steering
         except (SpiritScoutError, OSError, ValueError, TypeError) as exc:
             # 对话通道失败不影响主链路，但留痕可见
             self.ctx.audit.log("master.reply_failed", self.agent_id,
                                {"error": str(exc)[:200]})
             return None
+        finally:
+            stream.finish(stream_status)
 
     # ------------------------------------------------------------ 环形督导
 
@@ -242,13 +251,34 @@ class MasterInteraction:
         """
         assert self.ctx.audit is not None
         gate = SupervisionGate()
+        notified_reviews: dict[str, str] = {}
         while True:
             await asyncio.sleep(self._STEER_INTERVAL)
             digest = self._progress_digest(task_ids, include_supervision=True)
-            if not digest["tasks"] or not gate.ready(
-                    digest, getattr(self.ctx, "journal", None), getattr(self.ctx, "ring", None)):
+            from spiritscout.agents.master.research_plan import refresh_evidence
+
+            live_dag = getattr(self, '_active_research_dag', None)
+            reviews = refresh_evidence(live_dag, self.ctx.blackboard) if live_dag is not None else {}
+            tokens = {key: value['token'] for key, value in reviews.items()}
+            changed = {key: value for key, value in reviews.items() if notified_reviews.get(key) != value['token']}
+            if changed:
+                digest['plan_evidence_changes'] = changed
+                for key, value in changed.items():
+                    for task_id in live_dag.get(key).task_ids:
+                        self.ctx.ring.advise(task_id, '计划依据变化，请复核前提；变化不等于技术反证。' +
+                                             json.dumps(value, ensure_ascii=False), '运行时引用版本检查')
+                self._write_dag_snapshot(live_dag)
+            notified_reviews = tokens
+            if not digest["tasks"] or not (changed or gate.ready(
+                    digest, getattr(self.ctx, "journal", None), getattr(self.ctx, "ring", None),
+                    milestones_only=((getattr(self.ctx, 'extra', None) or {}).get('run_mode') in {'ctf', 'competition'}))):
                 continue
             steering = await self._llm_steer(digest, decisions)
+            if live_dag is not None and tokens != {key: value['token'] for key, value in
+                                                  refresh_evidence(live_dag, self.ctx.blackboard).items()}:
+                self.ctx.audit.log('decision.change', self.agent_id, {
+                    'action': 'guidance_deferred', 'reason': '生成期间计划依据变化，旧指导未投递。'})
+                continue
             for item in steering:
                 # 用户直达通道可能在模型等待期间发出新指令，投递前再次核对所有权。
                 if self.ctx.ring.pending_steering(item["agent"], task_id=item.get("task_id", "")) is not None:
@@ -261,6 +291,7 @@ class MasterInteraction:
         """本轮任务的实时进度摘要（子 Agent 随步上报的路线笔记）。"""
         bb = getattr(self.ctx, "blackboard", None)
         tasks: list[dict[str, Any]] = []
+        completed: list[dict[str, Any]] = []
         for tid in task_ids:
             read_versioned = getattr(bb, 'read_versioned', None)
             versioned = read_versioned(BlackboardLayer.TASK_STATE, tid) if callable(read_versioned) else None
@@ -272,6 +303,12 @@ class MasterInteraction:
             if task.get("status") not in {
                     TaskStatus.PENDING.value, TaskStatus.DISPATCHED.value,
                     TaskStatus.RUNNING.value}:
+                if include_supervision:
+                    completed.append({'task_id': tid, 'title': (task.get('payload') or {}).get('node_title', ''),
+                                      'status': task.get('status'),
+                                      'handoff': (data.get('summary') or {}).get('handoff', {}),
+                                      '_supervision': [{'steps_executed': r.get('steps_executed', 0)}
+                                                       for r in data.get('routes', [])]})
                 continue
             routes = [
                 {"route": r.get("name"), "status": r.get("status"),
@@ -292,18 +329,27 @@ class MasterInteraction:
                                         if k in challenge},
                           "steering": self.ctx.ring.steerings_for(
                               task.get("agent_type"), task_id=tid) if self.ctx.ring else [],
-                          "title": str(task.get("title", ""))[:80],
+                          "title": str((task.get('payload') or {}).get('node_title', task.get('title', '')))[:120],
+                          "discoveries": self.ctx.ring.discoveries_for(tid) if self.ctx.ring else [],
+                          'assistance_requests': self.ctx.ring.guidance_requests_for(tid) if self.ctx.ring else [],
                           "routes": routes})
             if include_supervision:
+                tasks[-1]['investigation_contract'] = (task.get('payload') or {}).get('investigation_contract') or {}
+                agents = getattr(self.ctx, 'agents', {})
+                worker = next((worker for kind, worker in agents.items() if kind.value == task.get('agent_type')), None)
+                tasks[-1]['handoff_supported'] = callable(getattr(worker, '_finish_stage_handoff', None))
                 tasks[-1]["_supervision"] = [
-                    {"route_id": r.get("route_id"), "status": r.get("status"),
+                    {"route_id": r.get("route_id"), "status": r.get("status"), 'steps_executed': r.get('steps_executed', 0),
                      "findings": r.get("findings", []), "blockers": r.get("blockers", [])}
                     for r in data.get("routes", [])]
         if self._light_supervision():
+            previous = getattr(self, '_execution_digest_cache', {})
+            cache = {task['task_id']: previous[task['task_id']] for task in tasks if task['task_id'] in previous}
             for task in tasks:
-                task["executions"] = execution_digest(getattr(self.ctx, "journal", None), task["task_id"])
+                task["executions"] = execution_digest(getattr(self.ctx, "journal", None), task["task_id"], cache)
+            self._execution_digest_cache = cache
         platform = self.ctx.extra.get("platform")
-        return {"tasks": tasks,
+        return {"tasks": tasks, "completed_tasks": completed,
                 "platform_progress": {k: v for k, v in platform.progress().items() if k != "updated_at"} if platform is not None
                 and hasattr(platform, "progress") else {}}
 

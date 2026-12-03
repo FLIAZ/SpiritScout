@@ -7,16 +7,162 @@ import json
 import threading
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from spiritscout.config.settings import GatewayConfig, ModelEntry
 from spiritscout.core.audit import NullAuditLogger
-from spiritscout.gateway.backends import extract_json
+from spiritscout.gateway.backends import LiteLLMBackend, extract_json
 from spiritscout.gateway.gateway import ModelGateway, chat_decision
 from spiritscout.gateway.registry import ModelRegistry
 
 
 class LocalHttpGatewayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_responses_stream_terminal_events_and_cleanup(self) -> None:
+        for mode in ('final_only', 'incomplete', 'failed', 'truncated', 'cancelled'):
+            with self.subTest(mode=mode):
+                entered = asyncio.Event()
+                close = AsyncMock()
+                delivered = []
+                response = SimpleNamespace(output=[], output_text='answer', usage=None,
+                                           status='incomplete' if mode == 'incomplete' else 'completed')
+
+                class Stream:
+                    aclose = close
+
+                    async def __aiter__(self):
+                        entered.set()
+                        if mode == 'cancelled':
+                            await asyncio.Event().wait()
+                        if mode in ('failed', 'truncated'):
+                            yield SimpleNamespace(type='response.reasoning_summary_text.delta', delta='partial')
+                            if mode == 'failed':
+                                yield SimpleNamespace(type='response.failed',
+                                                      response=SimpleNamespace(error=SimpleNamespace(message='broken')))
+                        else:
+                            yield SimpleNamespace(type=f'response.{response.status}', response=response)
+
+                pending = asyncio.create_task(LiteLLMBackend()._consume_responses_stream(
+                    Stream(), lambda kind, text: delivered.append((kind, text)), started=0))
+                if mode == 'cancelled':
+                    await entered.wait()
+                    pending.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await pending
+                elif mode in ('failed', 'truncated'):
+                    with self.assertRaisesRegex(RuntimeError, 'broken' if mode == 'failed' else '最终响应'):
+                        await pending
+                    self.assertEqual(delivered, [('reasoning', 'partial')])
+                else:
+                    result = await pending
+                    self.assertEqual(result['content'], 'answer')
+                    self.assertEqual(result['finish_reason'], response.status)
+                    self.assertEqual(delivered, [('text', 'answer')])
+                close.assert_awaited_once()
+
+    async def test_responses_stream_reaches_audit_before_completion_and_matches_nonstream(self) -> None:
+        from spiritscout.tools.invocation import ExecutionScope, current_execution_scope
+
+        received, delivered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        requests = []
+        response = {'id': 'resp_fixture', 'object': 'response', 'created_at': 1,
+                    'status': 'completed', 'model': 'fixture', 'output': [
+                        {'id': 'rs_fixture', 'type': 'reasoning',
+                         'summary': [{'type': 'summary_text', 'text': 'checking'}]},
+                        {'id': 'msg_fixture', 'type': 'message', 'role': 'assistant', 'status': 'completed',
+                         'content': [{'type': 'output_text', 'text': 'ok', 'annotations': []}]},
+                        {'id': 'fc_fixture', 'type': 'function_call', 'call_id': 'call_fixture',
+                         'name': 'inspect', 'arguments': '{"path":"/"}', 'status': 'completed'}],
+                    'usage': {'input_tokens': 110, 'output_tokens': 20, 'total_tokens': 130,
+                              'input_tokens_details': {'cached_tokens': 60}}}
+
+        async def handle(reader, writer):
+            try:
+                header = await reader.readuntil(b'\r\n\r\n')
+                size = next(int(line.split(b':', 1)[1]) for line in header.split(b'\r\n')
+                            if line.lower().startswith(b'content-length:'))
+                body = json.loads(await reader.readexactly(size))
+                requests.append(body)
+                self.assertEqual(header.split(b' ')[1], b'/v1/responses')
+                if body.get('stream'):
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n')
+
+                    async def send(event):
+                        event['sequence_number'] = send.sequence
+                        send.sequence += 1
+                        writer.write(('event: ' + event['type'] + '\ndata: ' + json.dumps(event) + '\n\n').encode())
+                        await writer.drain()
+
+                    send.sequence = 0
+                    await send({'type': 'response.reasoning_summary_text.delta', 'item_id': 'rs_fixture',
+                                'output_index': 0, 'summary_index': 0, 'delta': 'checking'})
+                    received.set()
+                    await release.wait()
+                    await send({'type': 'response.output_text.delta', 'item_id': 'msg_fixture',
+                                'output_index': 1, 'content_index': 0, 'delta': 'ok'})
+                    await send({'type': 'response.output_item.added', 'output_index': 2,
+                                'item': {**response['output'][2], 'arguments': ''}})
+                    for delta in ('{"path":', '"/"}'):
+                        await send({'type': 'response.function_call_arguments.delta', 'item_id': 'fc_fixture',
+                                    'output_index': 2, 'delta': delta})
+                    await send({'type': 'response.completed', 'response': response})
+                else:
+                    data = json.dumps(response).encode()
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: '
+                                 + str(len(data)).encode() + b'\r\nConnection: close\r\n\r\n' + data)
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(handle, '127.0.0.1', 0)
+        class StreamingAudit(NullAuditLogger):
+            def log(self, event_type, actor, detail):
+                super().log(event_type, actor, detail)
+                if event_type == 'agent.delta':
+                    delivered.set()
+
+        audit = StreamingAudit()
+        gateway = ModelGateway(ModelRegistry([ModelEntry(model='fixture', provider='openai_compatible',
+            api_format='responses', base_url=f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1',
+            api_key='local-fixture')]), config=GatewayConfig(max_retries=0), audit=audit)
+        messages = [{'role': 'system', 'content': 'stable prefix'}, {'role': 'user', 'content': 'inspect'}]
+        original = copy.deepcopy(messages)
+        token = current_execution_scope.set(ExecutionScope(agent_id='ctf-worker', task_id='fixture-task'))
+        pending = asyncio.create_task(gateway.chat(messages, preserve_context=True))
+        current_execution_scope.reset(token)
+        try:
+            await asyncio.wait_for(received.wait(), 10)
+            await asyncio.wait_for(delivered.wait(), 5)
+            self.assertFalse(pending.done())
+            deltas = [row for row in audit.records if row['type'] == 'agent.delta']
+            self.assertEqual(''.join(row['detail']['text'] for row in deltas), 'checking')
+            self.assertTrue(all(row['actor'] == 'ctf-worker' and row['detail']['kind'] == 'reasoning'
+                                for row in deltas))
+            release.set()
+            streamed = await asyncio.wait_for(pending, 10)
+            baseline = await gateway.chat(messages, preserve_context=True)
+            for field in ('content', 'reasoning', 'tool_calls', 'prompt_tokens', 'completion_tokens',
+                          'cached_input_tokens', 'finish_reason'):
+                self.assertEqual(getattr(streamed, field), getattr(baseline, field), field)
+            self.assertEqual(streamed.reasoning, 'checking')
+            self.assertEqual(streamed.tool_calls[0]['arguments'], {'path': '/'})
+            self.assertEqual(streamed.cached_input_tokens, 60)
+            self.assertEqual(gateway.budget.used_tokens, 260)
+            self.assertIsNotNone(streamed.first_delta_ms)
+            self.assertTrue(requests[0].pop('stream'))
+            self.assertEqual(requests[0], requests[1], '流式只改变传输，不改变上下文和生成参数')
+            self.assertEqual(messages, original)
+            reasoning = [row['detail']['text'] for row in audit.records
+                         if row['type'] == 'agent.delta' and row['detail']['kind'] == 'reasoning']
+            self.assertEqual(''.join(reasoning), 'checking', '完成事件不能重复回放思考内容')
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            server.close()
+            await server.wait_closed()
+
     async def test_sdk_cold_loading_yields_and_preserves_import_errors(self) -> None:
         from spiritscout.gateway.litellm_runtime import load_litellm
 

@@ -56,7 +56,7 @@
 #app > main :is(input:not([type="checkbox"], [type="radio"]), select, .selx-btn):hover:not(:disabled) {
   border-color: var(--line-strong);
 }
-#app > main :is(input, textarea, select, .selx-btn):not(:where(.side-chat-compose textarea)):focus-visible {
+#app > main :is(input, textarea, select, .selx-btn):not(:where(.side-chat-compose textarea, #comp-input)):focus-visible {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 #app > main :is(.tag, .resource-badge, .exp-ins-tag, .exp-hist-badge, .pf-ro) {

@@ -288,13 +288,20 @@ $("#m-save").onclick = async () => {
 };
 
 /* ---------- 供应商 ---------- */
+function providerProtocol(p) {
+  if (p.api_format === "responses") return "responses";
+  if (p.api_format === "anthropic_messages") return "anthropic_compatible";
+  if (p.api_format === "chat_completions") return "openai_compatible";
+  return p.provider === "anthropic_compatible" ? "anthropic_compatible" : "openai_compatible";
+}
+
 window.providerEdit = name => {
   const p = (S.providers || []).find(x => x.name === name);
   if (!p) return;
   S.pedit = name;
   $("#p-dlg-title").textContent = I18n.t`编辑供应商 ${name}`;
   $("#p-name").value = p.name;
-  $("#p-type").value = ["anthropic_compatible", "ollama"].includes(p.provider) ? p.provider : "openai_compatible";
+  $("#p-type").value = providerProtocol(p);
   $("#p-baseurl").value = p.base_url || "";
   $("#p-keyval").value = "";
   ProviderAccounts.fill(p);
@@ -387,7 +394,7 @@ function renderPanel(selKey) {
       $("#p-type").value = "openai_compatible";
     } else {
       $("#p-name").value = p.key;
-      $("#p-type").value = ["anthropic_compatible", "ollama"].includes(p.provider) ? p.provider : "openai_compatible";
+      $("#p-type").value = providerProtocol(p);
       $("#p-baseurl").value = p.base_url || "";
     }
     ProviderAccounts.fill(p.key === "custom" ? {} : p);
@@ -424,8 +431,11 @@ $("#p-save").onclick = async () => {
   const name = $("#p-name").value.trim();
   const keyval = $("#p-keyval").value.trim();
   if (!name) { toast(I18n.t("供应商名必填"), true); return; }
-  const original = (S.providers || []).find(p => p.name === S.pedit) || {};
-  const body = { api_format: original.api_format || "auto", name, provider: $("#p-type").value, base_url: $("#p-baseurl").value.trim(),
+  const protocol = $("#p-type").value;
+  const provider = protocol === "anthropic_compatible" ? "anthropic_compatible" : "openai_compatible";
+  const api_format = protocol === "responses" ? "responses"
+    : protocol === "anthropic_compatible" ? "anthropic_messages" : "chat_completions";
+  const body = { api_format, name, provider, base_url: $("#p-baseurl").value.trim(),
                  api_key: "", ...ProviderAccounts.fields() };
   // 密钥只走直填：服务端加密存入密钥库；编辑时留空 = 库内密钥保持不变
   if (keyval) body.api_key_value = keyval;

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 from spiritscout.agents.master.agent import MasterAgent, MasterContext
 from spiritscout.agents.sub.base import SubAgentContext
-from spiritscout.blackboard import Blackboard
 from spiritscout.config import SystemConfig
 from spiritscout.config.settings import ModelEntry
 from spiritscout.core.background import (
@@ -62,7 +62,6 @@ from spiritscout.knowledge.distillation import (
 )
 from spiritscout.knowledge.experience import (
     ExperienceStore,
-    format_insights,
 )
 from spiritscout.modes import ModeAssembler
 
@@ -160,45 +159,8 @@ def _make_assembler(infra: _Infra, enable_llm_planning: bool) -> ModeAssembler:
 
 
 def _recall_experience(infra: _Infra, experience: ExperienceStore, query: str) -> list[dict[str, Any]]:
-    """开局只读核对来源版本；来源丢失、更新或过期不删除经验，但不自动注入。"""
-    if getattr(getattr(infra, "authorization", None), "mode", None) == RunMode.SRC:
-        return []
-    import sqlite3
-
-    workspace = Path(infra.cfg.workspace.root).resolve()
-    checked: dict[tuple[str, str], bool] = {}
-    def valid(source: dict[str, Any]) -> bool:
-        try:
-            session = source.get('source_session', '')
-            ref = str(source.get('ref', ''))
-            layer, _, identifier = ref.partition(':')
-            key, _, version = identifier.rpartition('@')
-            if not session or Path(session).name != session or not key or not version.isdigit():
-                return False
-            identity = (session, ref)
-            if identity in checked:
-                return checked[identity]
-            checked[identity] = False
-            # 每次只持有一个外部只读连接，失效候选再多也不耗尽文件描述符。
-            with contextlib.ExitStack() as stack:
-                if session == workspace.name:
-                    bb = infra.blackboard
-                else:
-                    if not workspace.name.startswith('sess-') or not session.startswith('sess-'):
-                        return False
-                    path = workspace.parent / session / 'bb.db'
-                    if not path.is_file():
-                        return False
-                    bb = Blackboard(path, bus=None, readonly=True)
-                    stack.callback(bb.close)
-                if bb is None:
-                    return False
-                row = bb.read_versioned(BlackboardLayer(layer), key)
-                checked[identity] = bool(row and row[1] == int(version) and row[0].get('evidence_state') not in {'conflicting', 'expired'})
-                return checked[identity]
-        except (OSError, ValueError, TypeError, sqlite3.Error):
-            return False
-    return experience.recall(query, limit=infra.cfg.experience.recall_limit, source_validator=valid)
+    """兼容旧调用方；跨会话经验只允许通过按需历史查询读取。"""
+    return []
 
 
 async def _run_master(
@@ -236,9 +198,6 @@ async def _run_master(
     # 接收时已落盘的原话按消息 ID 幂等恢复；任务更新也不能覆盖并发答复。
     sync_user_context(infra.blackboard, dialogue_history=dialogue_history,
                       mission=None if followup_goal else mission, standing_rules=standing_rules)
-    # 每次运行只选一次相关、有来源的观察，其他会话新增经验不改写当前前缀。
-    recall = (_recall_experience(infra, experience, ' '.join((mission, target, str(getattr(assembly, 'notes', '') or ''))))
-              if experience and infra.authorization.mode != RunMode.SRC else [])
     master_extra: dict[str, Any] = {
         "run_mode": infra.authorization.mode.value,
         "mode_notes": assembly.notes, "mission": mission,
@@ -248,7 +207,6 @@ async def _run_master(
         "secretary_enabled": infra.cfg.secretary.enabled,
         "secretary_gateway": AgentBoundGateway(infra.gateway, infra.agent_models.get("secretary", "")),
         "standing_rules": standing_rules,
-        "recent_experience": format_insights(recall),
         "flag_manager": getattr(assembly, "flag_manager", None),
         "user_inbox": user_inbox if user_inbox is not None else [],
         "dialogue_history": dialogue_history,
@@ -281,7 +239,7 @@ async def _run_master(
         pause_gate=infra.pause_gate,  # 暂停门共持（图节点边界挂起）
         questions=infra.questions,   # 复盘向用户提问通道（ask_user 后端）
         journal=infra.tools.journal,
-        history_lookup=lookup_history if infra.authorization.mode == RunMode.SRC else None,
+        history_lookup=lookup_history,
     ))
     from spiritscout.agents.verifier import VerificationQueue
 
@@ -326,10 +284,32 @@ async def _run_master(
                                      error=f"{type(exc).__name__}: {exc}")
         raise
     finally:
-        if scanner is not None:
-            await scanner.close()
-            infra.builtin_ctx.pop('_scan_control', None)
-        await verifier.close()
+        try:
+            execution = master.ctx.extra.get('_task_runtime')
+            if execution is not None:
+                from spiritscout.core.cleanup import finish_cleanup
+
+                await finish_cleanup(execution.close())
+        finally:
+            try:
+                if scanner is not None:
+                    await scanner.close()
+            finally:
+                infra.builtin_ctx.pop('_scan_control', None)
+                await verifier.close()
+        from spiritscout.ctf.research_metrics import from_audit
+
+        try:
+            metrics = from_audit(infra.audit)
+            if infra.tools.journal is not None:
+                metrics['execution'] = infra.tools.journal.work_metrics()
+            run_summary['research_efficiency'] = metrics
+            infra.blackboard.write(BlackboardLayer.TASK_STATE, 'research-efficiency', {'research_efficiency': metrics},
+                                   updated_by='runtime')
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            # 指标失效不能覆盖原来的失败/取消原因；也不能用空指标伪装验收通过。
+            run_summary['research_efficiency'] = {'available': False, 'error': str(exc)}
+            infra.audit.log('research.metrics_failed', 'runtime', {'error': str(exc)})
     run_summary["recovery_mode"] = recovery_context.get("mode", "history_replan")
     if infra.tools.journal is not None:
         run_summary["execution_run_id"] = infra.tools.journal.run_id
@@ -338,8 +318,6 @@ async def _run_master(
     # 灵枢收尾提炼经验：从全场战报中提炼可复用洞察（非步骤），存入经验库。
     # 完成态提炼移到调用方与报告生成并行（两笔模型调用互不依赖，串行磨
     # 是收尾等待的大头）；取消/失败路径无报告可搭，仍在原地提炼
-    # 保持本次运行的召回快照；新的经验在下一次运行重新筛选。
-    master.ctx.extra["recent_experience"] = format_insights(recall)
     run_summary["mode_notes"] = assembly.notes
     if mission:
         run_summary["mission"] = mission
@@ -787,6 +765,8 @@ async def run_competition_engagement(
             platform_facts=adapter.facts if adapter is not None else None)
 
         verify_stats = run_summary.get("verification", {})
+        # CLI/浏览器在运行中导入的清单与派工同源，报告不再只看到启动时的空列表。
+        ordered = list(assembly.competition_context.get('challenges') or ordered)
 
         # 赛后提炼持久化后进入低优先后台槽；主任务不等模型总结。
         distill_task = _schedule_background_distill(

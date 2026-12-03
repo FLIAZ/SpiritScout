@@ -11,6 +11,7 @@ import os
 import sqlite3
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,14 @@ NAMES = frozenset(
 )
 WINDOW = 65536
 _ACTIVE: dict[str, Any] = {}
+
+
+def _wait_identity() -> tuple[str, dict[str, Any]]:
+    scope = current_execution_scope.get()
+    identity = {key: getattr(scope, key, '') for key in
+                ('task_id', 'route_id', 'agent_id', 'step_id', 'turn', 'tool_call_id')}
+    return identity['agent_id'] or 'runtime', {
+        'wait_id': uuid.uuid4().hex, **{key: value for key, value in identity.items() if value}}
 
 
 def active_jobs(workspace: str | Path):
@@ -334,15 +343,17 @@ class ShellJobs:
 
             token = background_output.set(emit)
             try:
-                job.result = await sandbox_exec(
-                    code,
-                    workspace_root=self.workspace,
-                    workspace_scope=job.scope,
-                    guard_root=self.guard_root,
-                    log_name="background-" + job.job_id,
-                    max_output_chars=4000,
-                )
-                job.status = "completed" if job.result.ok else "failed"
+                gate = _.get('_shared_write_gate')
+                async with gate if gate is not None else nullcontext():
+                    job.result = await sandbox_exec(
+                        code,
+                        workspace_root=self.workspace,
+                        workspace_scope=job.scope,
+                        guard_root=self.guard_root,
+                        log_name="background-" + job.job_id,
+                        max_output_chars=4000,
+                    )
+                job.status = "completed" if job.result.ok and job.result.returncode == 0 else "failed"
                 job.error = job.result.error
             except asyncio.CancelledError:
                 job.status = "stopped"
@@ -489,10 +500,13 @@ class ShellJobs:
                 )
             ),
         )
+        actor, context = _wait_identity()
+        started = time.monotonic()
         self.audit.log(
             "agent.waiting",
-            "runtime",
+            actor,
             {
+                **context,
                 "kind": "shell",
                 "job_id": job_id,
                 "condition": contains,
@@ -516,8 +530,9 @@ class ShellJobs:
         matched = job.matched[key] if contains else job.status != "running"
         self.audit.log(
             "agent.wait_ready",
-            "runtime",
+            actor,
             {
+                **context, 'waited_seconds': time.monotonic() - started,
                 "kind": "shell",
                 "job_id": job_id,
                 "matched": matched,
@@ -525,6 +540,13 @@ class ShellJobs:
             },
         )
         result = self.snapshot(job, matched=matched, timed_out=timed_out)
+        if contains and not matched and not any(job.output.values()):
+            data = json.loads(result.stdout)
+            data['observation_hint'] = (
+                '所监视的 stdout/stderr 没有输出；若命令把输出重定向到文件，此条件无法观察该文件。'
+                '后台工具已自动保存输出，无需另行重定向；核对实际输出来源，'
+                '不要原样延长等待。等待返回不表示进程已停止。')
+            result.stdout = json.dumps(data, ensure_ascii=False)
         result.tool = "shell_wait"
         return result
 
@@ -545,16 +567,27 @@ class ShellJobs:
         self, seconds: float | None = None, until: str = "", **_: Any
     ) -> ToolResult:
         delay = seconds_until(seconds, until)
+        actor, context = _wait_identity()
+        started = time.monotonic()
         self.audit.log(
             "agent.waiting",
-            "runtime",
-            {"kind": "timer", "wake_at": time.time() + delay},
+            actor,
+            {**context, "kind": "timer", "wake_at": time.time() + delay},
         )
         await asyncio.sleep(delay)
         if self.pause_gate is not None:
             await self.pause_gate.wait()
-        self.audit.log("agent.wait_ready", "runtime", {"kind": "timer"})
+        self.audit.log("agent.wait_ready", actor, {**context, "kind": "timer",
+                                                   'waited_seconds': time.monotonic() - started})
         return ToolResult("task_wait", True, stdout="已到达唤醒时间，可继续任务。")
+
+    async def cancel_scope(self, workspace_scope: str) -> None:
+        """只回收所属分支的真实工作，等待底层执行器完成取消。"""
+        jobs = [job for job in self.jobs.values() if job.scope == workspace_scope and job.task is not None]
+        for job in jobs:
+            if not job.task.done():
+                job.task.cancel()
+        await asyncio.gather(*(job.task for job in jobs), return_exceptions=True)
 
     async def aclose(self):
         self.closed = True
@@ -641,7 +674,7 @@ SCHEMAS = [
     ),
     schema(
         "shell_start",
-        "在 Linux 沙箱启动持续运行的后台 Shell，立即返回 job_id；不要再用 nohup。结束会话时回收进程。按本次行为声明 action，危险操作仍走审批。",
+        "在 Linux 沙箱启动后台 Shell，立即返回 job_id；stdout/stderr 自动存档并用于条件唤醒，不要重定向到文件后再等 stdout 标记。需要副本可用 tee 并保留 pipefail/真实退出码，勿让末尾 echo 掩盖失败。调用前核对外部脚本的默认重试、并发和 worker 轮换是否符合最新用户限制，一条命令不等于一次尝试。结束会话时回收进程；按实际行为声明 action。",
         {
             "code": {"type": "string"},
             "label": {"type": "string", "description": "便于区分并行后台任务的名称"},

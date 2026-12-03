@@ -8,7 +8,8 @@
 const TaskTrace = (() => {
   const terminal = new Set(["done", "failed", "cancelled", "pruned"]);
   const statuses = {running:I18n.t("执行中"), done:I18n.t("已完成"), failed:I18n.t("执行失败"), cancelled:I18n.t("已撤销"), pruned:I18n.t("已暂缓"), waiting:I18n.t("等待返回")};
-  const supported = /^(task\.(start|done|failed|cancelled|pruned)|agent\.(turn|delta|tool_call|tool_result|conclude|note|progress|ask_user|ask_answered|blocked|error)|executor\.identity|model\.(started|call|failed|cancelled))$/;
+  const supported = /^(task\.(start|done|failed|cancelled|pruned)|agent\.(turn|delta|tool_call|tool_result|conclude|note|progress|ask_user|ask_answered|blocked|error|waiting|wait_ready|wait_interrupted)|executor\.identity|model\.(started|call|failed|cancelled))$/;
+  const waitEvents=new Set(['agent.waiting','agent.wait_ready','agent.wait_interrupted']);
   const wrapper = name => name === "investigate" || name === "explore";
   const worker = actor => !!actor && !/^(master(?:-|$)|gateway$|runtime$|system$|user$)/.test(actor);
   /** @returns {TraceStore} */
@@ -19,6 +20,31 @@ const TaskTrace = (() => {
   ]).has(String(scope || ""));
   let timelineEpoch = 0, activeIntentKey = null;
   const keyOf = (actor, id) => JSON.stringify([actor, id]);
+  /** @param {TraceStore} store @param {AuditEvent} e @returns {AuditEvent | null} */
+  function bindWait(store,e) {
+    const d=e.detail || {}, actor=d.agent_id || (worker(e.actor) ? e.actor : '');
+    if(actor && d.task_id) return {...e,actor};
+    const kind=d.kind || (d.tool==='task_wait' ? 'timer' : d.tool==='shell_wait' ? 'shell' : '');
+    const matches=[];
+    for(const task of store.tasks.values()) {
+      if(actor && task.actor!==actor || d.task_id && task.id!==d.task_id) continue;
+      if(e.type==='agent.waiting') {
+        for(const tool of task.tools.values()) if(tool.status==='running' &&
+            tool.name===(kind==='timer' ? 'task_wait' : 'shell_wait') &&
+            (!d.job_id || tool.call.arguments?.job_id===d.job_id)) matches.push({task,tool,wait:null});
+      } else {
+        for(const wait of task.waits.values()) if(
+          d.wait_id ? wait.key===d.wait_id : d.tool_call_id ? wait.toolCallId===d.tool_call_id :
+          !wait.ended && (!kind || wait.kind===kind) && (!d.job_id || wait.jobId===d.job_id))
+          matches.push({task,tool:null,wait});
+      }
+    }
+    // 旧 runtime 事件仅在实际调用/等待记录唯一时绑定；并行等待有歧义就保留独立事件。
+    if(matches.length!==1) return null;
+    const {task,tool,wait}=matches[0];
+    return {...e,actor:task.actor,detail:{...d,task_id:task.id,route_id:tool?.route || wait?.route,
+      tool_call_id:tool?.id || wait?.toolCallId,wait_id:wait?.key || d.wait_id}};
+  }
   /** @param {TraceSegment} segment */
   const taskIntent = segment => segment.event.type === "agent.turn" &&
     !segment.event.detail?.route_id && !segment.event.detail?.route;
@@ -59,6 +85,11 @@ const TaskTrace = (() => {
    * @returns {TraceTask | null}
    */
   function reduce(store, e, eventId = null) {
+    if(waitEvents.has(e.type)) {
+      const owned=bindWait(store,e);
+      if(!owned) return null;
+      e=owned;
+    }
     if (typeof S !== "undefined" && S.state?.session?.mode === "src") {
       if (e.type === "agent.conclude") e={...e,detail:{...e.detail,summary:""}};
       else if (/^task\.(done|failed|cancelled|pruned)$/.test(e.type)) e={...e,detail:{...e.detail,conclusions:[]}};
@@ -84,12 +115,13 @@ const TaskTrace = (() => {
     const d = e.detail || {}, key = resolve(store,e);
     if(e.type === "model.started" && d.call_id &&
         (d.response_format === "json" || machineScope(d.cache_scope))) store.machineCalls.add(d.call_id);
-    if(e.type === "agent.delta" && d.call_id && store.machineCalls.has(d.call_id)) return null;
+    if(e.type === "agent.delta" && d.call_id && store.machineCalls.has(d.call_id)
+        && !(d.public === true && ["text","reset"].includes(d.kind))) return null;
     let task = store.tasks.get(key);
     if (!task) {
       task = {key, id:d.task_id || "", actor:e.actor, title:"", status:"running", progress:I18n.t("正在准备"), tools:new Map(),
         texts:new Map(), completedTexts:new Set(), steps:new Map(), segments:new Map(), activeIntents:new Map(), activeSteps:new Map(), routeAliases:new Map(),
-        conclusions:new Map(), modelSteps:new Map(), started:false, summary:"", updated:e.ts, event:e, version:0,
+        conclusions:new Map(), modelSteps:new Map(), waits:new Map(), started:false, summary:"", updated:e.ts, event:e, version:0,
         currentSegmentKey:"", segmentSerial:0, startId:eventId, endId:eventId};
       store.tasks.set(key,task);
     }
@@ -171,7 +203,7 @@ const TaskTrace = (() => {
     const semantic=e.type === "agent.progress" && typeof d.exploration?.intent === "string"
       ? d.exploration.intent.trim() : "";
     const publicMessage=!!(publicText || angle || semantic);
-    const segmentable=!/^task\./.test(e.type) && e.type!=="model.call" &&
+    const segmentable=!/^task\./.test(e.type) && e.type!=="model.call" && !waitEvents.has(e.type) &&
       !(e.type==="agent.delta" && ["reasoning","tool_call"].includes(d.kind));
     /** @type {TraceSegment | null} */
     let segment=null;
@@ -284,6 +316,36 @@ const TaskTrace = (() => {
         if(segment) segment.texts.set(publicKey,text);
       }
     }
+    if(waitEvents.has(e.type)) {
+      const kind=d.kind || (d.tool==='task_wait' ? 'timer' : 'shell');
+      const tools=[...task.tools.values()].filter(tool=>tool.status==='running' && tool.route===route &&
+        (d.tool_call_id ? tool.id===d.tool_call_id : tool.name===(kind==='timer' ? 'task_wait' : 'shell_wait')));
+      const tool=tools.length===1 ? tools[0] : null;
+      const id=d.wait_id || d.tool_call_id || tool?.id || `${kind}:${e.seq || e.ts}`;
+      let wait=task.waits.get(id) || [...task.waits.values()].find(item=>d.tool_call_id && item.toolCallId===d.tool_call_id);
+      if(!wait) {
+        wait={key:id,kind,route,stepKey:tool?.stepKey || step?.key || '',
+          segmentKey:tool?.intentKey || step?.intentKey || task.activeIntents.get(route)?.key || '',
+          toolCallId:d.tool_call_id || tool?.id,jobId:d.job_id,status:'waiting'};
+        task.waits.set(wait.key,wait);
+      }
+      if(e.type==='agent.waiting') {
+        wait.started ||= e;wait.condition=d.condition;
+      } else {
+        wait.ended=e;
+        wait.status=e.type==='agent.wait_interrupted' ? 'interrupted' : d.timed_out ? 'timeout' : 'ready';
+      }
+      const owner=task.steps.get(wait.stepKey), parent=task.segments.get(wait.segmentKey);
+      if(owner && !terminal.has(task.status) && !terminal.has(owner.status)) {
+        owner.status=wait.ended ? 'running' : 'waiting';owner.progress=waitLabel(wait);
+      }
+      if(parent) {
+        if(!terminal.has(task.status)) parent.status=wait.ended ? 'running' : 'waiting';
+        if(eventId!=null) parent.endId=Math.max(parent.endId || 0,eventId);
+        parent.version++;
+      }
+      task.progress=waitLabel(wait);
+    }
     if (e.type === "agent.ask_user" || e.type === "agent.blocked") {
       task.waitingReasons ||= new Map();
       task.waitingReasons.set(route,textOf(d.question || d.reason || d.message || I18n.t("等待补齐必要条件")));
@@ -371,6 +433,7 @@ const TaskTrace = (() => {
       task.endEvent=e;task.status=/** @type {import('./frontend-types').TaskStatus} */ (e.type.slice(5));task.waitingReason="";task.waitingReasons?.clear();
       for(const s of task.steps.values()) if(!terminal.has(s.status)) s.status=task.status;
       for(const item of task.segments.values()) if(!terminal.has(item.status)) item.status=task.status;
+      for(const wait of task.waits.values()) if(!wait.ended) {wait.ended=e;wait.status='closed';}
       if(d.conclusions?.length) task.conclusions.clear();
       for (const item of d.conclusions || []) {
         if(item.text) task.conclusions.set(item.route || "",textOf(item.text));
@@ -513,6 +576,31 @@ const TaskTrace = (() => {
     return [...skills.values()].map(skill=>({...skill,paths:[...skill.paths]}));
   }
   let rows=new Map(), segmentRows=new Map(), summaryRows=new Map();
+  /** @param {import('./frontend-types').TraceWait} wait */
+  function waitLabel(wait) {
+    const kind=wait.kind==='timer' ? I18n.t('定时等待') : I18n.t('后台等待');
+    if(!wait.ended) return wait.kind==='timer' ? I18n.t('等待定时唤醒') : I18n.t('等待后台任务');
+    const measured=wait.ended.detail?.waited_seconds;
+    const elapsed=measured ?? (wait.started ? (Date.parse(wait.ended.ts || '')-Date.parse(wait.started.ts || ''))/1000 : NaN);
+    const duration=Number.isFinite(elapsed) && elapsed>=0 ? I18n.t` ${Math.round(elapsed)} 秒` : '';
+    const result=wait.status==='timeout' ? I18n.t('等待超时，后台进程未停止')
+      : wait.status==='interrupted' ? (wait.kind==='timer' ? I18n.t('转入新指导') : I18n.t('转入新指导，未停止后台进程'))
+      : wait.status==='closed' ? I18n.t('等待随任务结束')
+      : wait.kind==='shell' && wait.ended.detail?.matched===false ? I18n.t('进程结束，条件未命中') : I18n.t('已继续');
+    return `${kind}${duration} · ${result}${!wait.started ? I18n.t('（开始记录不在本页）') : ''}`;
+  }
+  const renderedWaits=new WeakMap();
+  /** @param {import('./frontend-types').TraceWait[]} waits @param {HTMLElement} target */
+  function renderWaits(waits,target) {
+    target.hidden=!waits.length;
+    const html=waits.map(wait=>{
+      const start=wait.started?.ts, end=wait.ended?.ts;
+      const range=typeof evElapsed==='function' ? [start && evElapsed(start),end && evElapsed(end)].filter(Boolean).join('–') : '';
+      return `<div class="task-wait-state" data-status="${wait.status}">${range ? `<time>${esc(range)}</time>` : ''}
+        <span>${esc(waitLabel(wait))}</span>${wait.condition ? `<code title="${esc(wait.condition)}">${esc(wait.condition)}</code>` : ''}</div>`;
+    }).join('');
+    if(renderedWaits.get(target)!==html) {target.innerHTML=html;renderedWaits.set(target,html);}
+  }
   const dirty=new Set();
   const present=row=>typeof traceIsPresent === "function" ? traceIsPresent(row) : !!row?.isConnected;
   const renderedSegments=new WeakMap();
@@ -728,19 +816,20 @@ const TaskTrace = (() => {
     const pending=[...task.segments.values()].filter(segment=>!hasNarrative(segment));
     const pendingTools=[...new Set(pending.flatMap(segment=>[...segment.toolKeys]))]
       .map(key=>task.tools.get(key)).filter(tool=>tool && !wrapper(tool.name));
+    const pendingWaits=[...task.waits.values()].filter(wait=>!hasNarrative(task.segments.get(wait.segmentKey) || {intent:'',texts:new Map()}));
     let row=rows.get(task.key);
-    if(row || task.started || task.title || pendingTools.length) {
+    if(row || task.started || task.title || pendingTools.length || pendingWaits.length) {
       if(!present(row)) {
         row=traceAppend(task.event,I18n.html`<details class="task-thread task-dispatch task-execution-only" aria-label="任务执行记录">
           <summary class="task-heading">${sealOf(task.actor)}<strong></strong><span class="task-status"></span></summary>
-          <p class="task-context"></p><p class="task-skills" hidden></p>
+          <p class="task-context"></p><p class="task-skills" hidden></p><div class="task-waits" hidden></div>
           <div class="task-tools"></div><pre class="task-execution-records"></pre>
         </details>`,"tl-task");
         rows.set(task.key,row);row.dataset.taskId=task.id;row.dataset.taskPart="dispatch";
       }
       if(task.startId != null) row.dataset.historyId=row.dataset.historyStart=String(task.startId);
       if(task.endId != null) row.dataset.historyEnd=String(task.endId);
-      row.hidden=!!narratives.length && !pendingTools.length;
+      row.hidden=!!narratives.length && !pendingTools.length && !pendingWaits.length;
       const root=row.querySelector(".task-thread");
       renderTitle(root,task.title || I18n.t("此前意图的执行明细"));
       root.dataset.status=task.status;row.dataset.taskStatus=task.status;
@@ -749,6 +838,7 @@ const TaskTrace = (() => {
       const skillLine=root.querySelector(".task-skills"),skills=skillsOf(task);
       skillLine.hidden=!skills.length;skillLine.textContent=skills.map(skill=>I18n.t`使用技能「${skill.id}」· v${skill.version} · 已读 ${skill.paths.length} 个文件`).join("；");
       renderTools(task,pendingTools,root.querySelector(".task-tools"));
+      renderWaits(pendingWaits,root.querySelector('.task-waits'));
       renderRecords(new Map(pending.flatMap(segment=>[...segment.records])),root.querySelector(".task-execution-records"));
     }
     for(const segment of narratives) {
@@ -765,6 +855,7 @@ const TaskTrace = (() => {
           <header class="task-heading">${sealOf(task.actor)}<span class="task-marker" aria-hidden="true"></span><strong></strong><span class="task-status"></span></header>
           <div class="task-stage-summary md" aria-live="polite"></div>
           <p class="task-repetition" role="status" hidden></p>
+          <div class="task-waits" hidden></div>
           <details class="task-step"><summary>执行明细 <span class="task-tool-count"></span></summary>
             <p class="task-progress"></p><div class="task-tools"></div><pre class="task-execution-records"></pre>
           </details></section>`,"tl-task tl-task-step");
@@ -790,6 +881,7 @@ const TaskTrace = (() => {
       const normalize=value=>String(value || "").trim().replace(/[。.!！]+$/u, "");
       target.hidden=!text || normalize(text)===normalize(title);
       renderNarrative(target,notes,animate);
+      renderWaits([...task.waits.values()].filter(wait=>wait.segmentKey===segment.key),stage.querySelector('.task-waits'));
       const owned=[...segment.toolKeys].map(key=>task.tools.get(key)).filter(tool=>tool && !wrapper(tool.name)), list=group.querySelector(".task-tools");
       list.hidden=!owned.length;
       group.hidden=!owned.length && !segment.records.size;
@@ -822,11 +914,17 @@ const TaskTrace = (() => {
    */
   function push(e, eventId = null, {animate = false} = {}) {
     if(e.type==="user.answered" && !textOf(e.detail?.answer).trim()) return false;
-    if(["user.message","user.answered","user.attachment","master.reply","master.reply_failed","agent.reply","agent.reply_failed"].includes(e.type)) {
-      timelineEpoch++;activeIntentKey=null;return false;
+    if(["user.message","user.answered","user.attachment","master.reply_stream","master.reply","master.reply_failed","agent.reply","agent.reply_failed",
+        'ring.steer','ring.steer_feedback','master.hint','master.guidance_answered','agent.guidance_requested'].includes(e.type)
+        || e.type==='decision.change' && ['llm_mode_route','dispatch_plan','dispatch_plan_skipped','investigation_update',
+          'meta_plan','review','user_feed_consumed'].includes(e.detail?.action)) {
+      flush();timelineEpoch++;activeIntentKey=null;return false;
     }
     const task=reduce(store,e,eventId);
-    if(!task) return false;
+    if(!task) {
+      if(waitEvents.has(e.type)) {flush();timelineEpoch++;activeIntentKey=null;}
+      return false;
+    }
     if(e.type==="agent.delta" && (!e.detail?.kind || e.detail.kind==="text")) {
       const segment=task.segments.get(task.currentSegmentKey);
       if(segment) {
@@ -844,7 +942,7 @@ const TaskTrace = (() => {
       rec.chars+=text.length;rec.tail=(rec.tail+text).slice(-6000);S.think.set(e.actor,rec);
     }
     const visible=[...task.segments.values()].filter(hasNarrative);
-    const needsTaskRow=(task.started || task.title || [...task.tools.values()].some(tool=>!wrapper(tool.name))) && !present(rows.get(task.key));
+    const needsTaskRow=(task.started || task.title || task.waits.size || [...task.tools.values()].some(tool=>!wrapper(tool.name))) && !present(rows.get(task.key));
     if(needsTaskRow || visible.some(segment=>!present(segmentRows.get(segment.key)))
         || terminal.has(task.status) && outcomeText(task) && !present(summaryRows.get(task.key))) render(task);
     else if(visible.length || present(rows.get(task.key))) {
@@ -855,6 +953,7 @@ const TaskTrace = (() => {
         dirty.clear();
       },100);
     }
+    if(waitEvents.has(e.type) && e.type!=='agent.waiting') {flush();timelineEpoch++;activeIntentKey=null;}
     // 与历史窗口一起释放已移出页面的任务，不影响仍在阅读的折叠块。
     if(rows.size>250) for(const [key,row] of rows) if(!present(row)) {
       if([...taskSegments(key)].some(segmentRow=>present(segmentRow)) || present(summaryRows.get(key))) continue;
@@ -875,7 +974,7 @@ const TaskTrace = (() => {
   function progressSnapshot() {
     return [...store.tasks.values()].filter(task=>task.id).map(task=>({
       task_id:task.id, actor:task.actor, title:task.title, status:task.status,
-      text:liveSummary(task), waiting:task.waitingReason || "", updated:task.updated}));
+      text:liveSummary(task), waiting:task.waitingReason || [...task.waits.values()].filter(wait=>!wait.ended).map(waitLabel).join('；'), updated:task.updated}));
   }
   function reset({preserveTools = false} = {}) {
     if(timer !== null) clearTimeout(timer);

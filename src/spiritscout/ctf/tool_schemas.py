@@ -11,6 +11,7 @@ from spiritscout.tools.background import SCHEMAS as BACKGROUND_SCHEMAS
 from spiritscout.tools.catalog import MCP_PROXY_SCHEMAS
 from spiritscout.tools.cve import SCHEMA as CVE_SCHEMA
 from spiritscout.tools.cyberchef import SCHEMAS as CYBERCHEF_SCHEMAS
+from spiritscout.tools.history import SCHEMA as HISTORY_SCHEMA
 from spiritscout.tools.http_responses import SCHEMA as RESPONSE_SCHEMA
 from spiritscout.tools.spec import ActionCategory
 from spiritscout.tools.web_search import SEARCH_SCHEMA
@@ -47,6 +48,13 @@ CTF_TOOL_SCHEMAS = [
              "status": {"type": "string", "enum": ["accepted", "completed", "blocked"]},
              "detail": {"type": "string", "description": "计划、执行证据或阻塞原因"}},
             ["instruction_id", "status", "detail"]),
+        _fn('ask_master', '独立探索遇到明确难题时向灵枢求一个提示；带上已尝试的方法与结果，'
+            '不要为普通步骤、进度汇报或已有工具用法反复求助。等待答复后仍由你自主选择并验证下一步。',
+            {'question': {'type': 'string', 'maxLength': 800, 'description': '卡住的具体问题或不能区分的假设'},
+             'tried': {'type': 'string', 'maxLength': 2000, 'description': '已有理解、已试方法及结果，避免老师重复建议'},
+             'evidence_refs': {'type': 'array', 'maxItems': 12, 'items': {'type': 'string', 'maxLength': 200},
+                               'description': '已有实际执行引用'}},
+            ['question', 'tried', 'evidence_refs']),
         _fn("http_request",
             "向赛题目标发一次 HTTP 请求并拿到响应（状态码/响应头/正文摘要）。"
             "GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS 全部支持——表单提交、"
@@ -151,8 +159,7 @@ CTF_TOOL_SCHEMAS = [
              "note": {"type": "string",
                       "description": "一句话说明文件是什么（可选，展示在文件卡片上）"}},
             required=["path"]),
-        _fn("asset_memory_lookup", "读取同一主机的跨会话历史观测；历史不代表当前事实，不含凭据或授权。",
-            {"host": {"type": "string"}, "query": {"type": "string"}, "offset":{"type":"integer","minimum":0}}, required=["host"]),
+        HISTORY_SCHEMA,
         SEARCH_SCHEMA,
         CVE_SCHEMA,
         AI_SCHEMA,
@@ -215,11 +222,12 @@ CTF_TOOL_SCHEMAS = [
             required=["flag"]),
         _fn("spawn",
             "派生一个分支执行者去独立推进一个子问题，其最终结论会回传给你。"
-            "当前分支会等待其收尾；可独立推进的扫描请用 scanner_control，不占用主线等待。"
+            "省略 wait 时等待收尾；wait=false 时返回独立子任务 ID，父分支可继续；用 team_read 查看分支状态和结果。"
             "brief 写清：为什么需要这个分支、它专属的任务是什么、解决什么"
             "问题、与当前工作的边界（它不做什么）；expect 写清期望回传的"
             "结论。各司其职：子问题值得独立推进时才派，顺手能做的不要派。",
-            {"brief": {"type": "string",
+            {"wait": {"type": "boolean", "description": "是否等待分支收尾，默认 true"},
+             "brief": {"type": "string",
                        "description": "分支任务简报（为什么派/做什么/边界）"},
              "expect": {"type": "string",
                         "description": "期望回传的结论"}},

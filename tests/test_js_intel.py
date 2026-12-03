@@ -138,8 +138,156 @@ class JSIntelTests(unittest.TestCase):
                         if _is_api_observation(item, data['script_url'])}
             self.assertEqual(accepted, {'/api/user'})
 
+    def test_ast_tracks_request_config_and_axios_instance_parameters(self):
+        with tempfile.TemporaryDirectory() as root:
+            data = analyze_script('''
+                import http from 'axios';
+                const prefix = '/v1';
+                const api = http.create({baseURL: prefix});
+                const options = {method: 'PATCH', body: JSON.stringify({id, name: 'test'})};
+                fetch('/api/' + 'users', options);
+                api.post('/orders', {productId: 1}, {params: {tenantId}, headers: {'X-Trace': trace}});
+            ''', 'https://example.com/static/app.js', SessionSecrets(root))
+            fetch, axios = data['endpoint_hints']
+            self.assertEqual((fetch['route'], fetch['method']), ('/api/users', 'PATCH'))
+            self.assertEqual(fetch['param_locations'], {'id': 'json', 'name': 'json'})
+            self.assertEqual((axios['route'], axios['method']), ('/v1/orders', 'POST'))
+            self.assertEqual(axios['param_locations'], {
+                'productId': 'json', 'tenantId': 'query', 'X-Trace': 'header'})
+            self.assertGreater(fetch['line'], 1)
+            self.assertFalse(data['static_analysis']['partial'])
+
+    def test_ast_keeps_dynamic_methods_unknown_and_does_not_parse_comments_as_calls(self):
+        with tempfile.TemporaryDirectory() as root:
+            data = analyze_script('''
+                // fetch('/api/comment', {method: 'DELETE'});
+                const note = "axios.delete('/api/string')";
+                fetch('/api/dynamic', {method});
+                fetch('/api/spread', {...options});
+                fetch(`/api/users/${userId}`);
+                function custom(fetch) {fetch('/api/local');}
+            ''', 'https://example.com/app.js', SessionSecrets(root))
+            self.assertEqual([(h['route'], h['method']) for h in data['endpoint_hints']], [
+                ('/api/dynamic', 'UNKNOWN'), ('/api/spread', 'UNKNOWN'), ('', 'GET')])
+            self.assertEqual(data['static_analysis']['unresolved_calls'], 3)
+            self.assertNotIn('/api/comment', data['routes'])
+
+    def test_ast_does_not_reuse_shadowed_mutated_or_forward_constants(self):
+        from spiritscout.tools.js_static import requests
+
+        data = requests('''
+            const method = 'DELETE';
+            function f(method) { fetch('/api/scoped', {method}); }
+            const options = {method: 'POST'};
+            options.method = runtimeMethod;
+            fetch('/api/mutated', options);
+            fetch('/api/forward', future);
+            const future = {method: 'PUT'};
+        ''')
+        self.assertEqual([h['method'] for h in data['endpoint_hints']], ['UNKNOWN'] * 3)
+        for source in ("import {fetch} from 'custom'; fetch('/api/x')",
+                       "const {fetch}=custom; fetch('/api/x')",
+                       "function f(){if(x){var fetch=custom};fetch('/api/x')}"):
+            with self.subTest(source=source):
+                self.assertEqual(requests(source)['endpoint_hints'], [])
+        data = requests("const cfg={method:'POST'}; const alias=cfg; alias.method=method; fetch('/api/x',cfg)")
+        self.assertEqual(data['endpoint_hints'][0]['method'], 'UNKNOWN')
+
+    def test_ast_reports_syntax_failure_without_losing_valid_neighbor_call(self):
+        from spiritscout.tools.js_static import requests
+
+        data = requests("fetch('/api/valid'); const broken = ;")
+        self.assertTrue(data['static_analysis']['partial'])
+        self.assertTrue(data['static_analysis']['syntax_errors'])
+        self.assertEqual(data['endpoint_hints'][0]['route'], '/api/valid')
+
+    def test_large_source_preserves_candidates_without_claiming_complete_ast_or_method(self):
+        from spiritscout.tools.js_static import requests
+
+        source = '/*' + 'x' * (300 * 1024) + '*/fetch("/api/large", {method:"DELETE"});'
+        data = requests(source)
+        self.assertTrue(data['static_analysis']['partial'])
+        self.assertEqual(data['static_analysis']['reason'], 'source_size_limit')
+        self.assertEqual(data['endpoint_hints'][0]['route'], '/api/large')
+        self.assertEqual(data['endpoint_hints'][0]['method'], 'UNKNOWN')
+
+    def test_model_hints_merge_repeated_calls_and_keep_parameter_union(self):
+        from spiritscout.agents.js_reverse import _hint_digest
+
+        with tempfile.TemporaryDirectory() as root:
+            data = analyze_script("axios.post('/api/user',{name});" * 200 +
+                                  "axios.post('/api/user',{id});", 'https://example.com/app.js', SessionSecrets(root))
+        hints = _hint_digest(data)
+        self.assertEqual(len(hints), 1)
+        self.assertEqual(hints[0]['param_locations'], {'name': 'json', 'id': 'json'})
+        legacy = [{'route': '/api/user', 'method': 'POST', 'source': 'axios'}] * 80
+        self.assertLess(len(json.dumps(hints)), len(json.dumps(legacy)))
+
+    def test_ast_publication_uses_page_base_and_links_hypothesis_to_endpoint(self):
+        from spiritscout.agents.js_reverse import JSReverseAgent
+        from spiritscout.core.models import Scope
+
+        with tempfile.TemporaryDirectory() as root:
+            bb = Blackboard(Path(root) / 'bb.db')
+            try:
+                ctx = SimpleNamespace(for_agent=lambda key: ctx, shared_cache=None, blackboard=bb)
+                agent = JSReverseAgent(ctx, enable_llm_planning=False)
+                data = analyze_script("fetch('api/user', {method:'POST', body:JSON.stringify({userId})});",
+                                      'https://example.com/static/app.js', SessionSecrets(root))
+                data['document_url'] = 'https://example.com/workspace/index.html'
+                data['analysis'] = {'hypotheses': [{
+                    'claim': '需要核对对象归属', 'subject': '/workspace/api/user', 'test_type': '对象级权限'}]}
+                agent._publish_script(data, Scope(allowed_domains=['example.com']))
+                endpoints = [r for r in bb.query(BlackboardLayer.ASSET)
+                             if r['data'].get('asset_type') == 'endpoint']
+                self.assertEqual(len(endpoints), 1)
+                endpoint = endpoints[0]
+                self.assertEqual(endpoint['data']['value'], 'https://example.com/workspace/api/user')
+                self.assertEqual(endpoint['data']['attrs']['param_locations'], {'userId': 'json'})
+                hypothesis = next(r['data'] for r in bb.query(BlackboardLayer.TOPOLOGY)
+                                  if r['data'].get('kind') == 'exploration')
+                self.assertIn(f"asset:{endpoint['record_id']}@{endpoint['version']}", hypothesis['asset_refs'])
+                data.pop('document_url')
+                data['script_url'] = 'https://example.com/standalone.js'
+                agent._publish_script(data, Scope(allowed_domains=['example.com']))
+                assets = bb.query(BlackboardLayer.ASSET)
+                self.assertEqual(sum(r['data'].get('asset_type') == 'endpoint' for r in assets), 1)
+                standalone = next(r['data'] for r in assets if r['data'].get('value') == data['script_url'])
+                self.assertEqual(standalone['attrs']['static_analysis']['unresolved_base_calls'], 1)
+            finally:
+                bb.close()
+
 
 class SecretInjectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_analysis_retains_ownership_until_worker_exits(self):
+        import threading
+
+        from spiritscout.agents.js_reverse import _analyze_script
+
+        entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+        def parse(*args):
+            entered.set()
+            release.wait(3)
+            exited.set()
+            return {}
+        with patch('spiritscout.agents.js_reverse.analyze_script', side_effect=parse):
+            task = asyncio.create_task(_analyze_script('source', 'https://example.com/app.js', None))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertTrue(exited.is_set())
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def _script_projection(self, body, partition):
         from spiritscout.agents.js_reverse import JSReverseAgent
         from spiritscout.core.audit import NullAuditLogger

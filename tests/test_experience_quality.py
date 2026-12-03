@@ -1,7 +1,6 @@
 """经验来源、相关召回与原有调用／缓存契约。"""
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import tempfile
@@ -10,6 +9,8 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+from test_experience import distilled_item, supported_observation
 
 from spiritscout.blackboard import Blackboard
 from spiritscout.core.models import BlackboardLayer, RunMode
@@ -23,6 +24,26 @@ def source(session='sess-source', state='observed'):
 
 
 class ExperienceQualityTests(unittest.TestCase):
+    def test_transfer_relations_survive_reopen_and_are_readable_by_reference(self):
+        transfer = {'phenomenon': '两个组件解释同一数据', 'preconditions': '同一份可追溯原始样本',
+                    'capability': '识别转换差异', 'failure_modes': '控制样本无效时没有结论',
+                    'validation': '更换样本外观后仍获得相同条件关系'}
+        key = self.store.add('转换差异的适用条件', context='数据归档', tags=['转换'], transfer=transfer,
+                             source_session='sess-source', sources=[source()])
+        reopened = ExperienceStore(self.path)
+        self.addCleanup(reopened.close)
+        item = reopened.search(key)[0]
+        self.assertEqual(item['transfer'], transfer)
+        self.assertEqual(reopened.search('控制样本无效')[0]['insight_id'], key)
+        self.assertEqual(item['quality_status'], 'referenced')
+        self.assertIn(key, format_insights([item])[0])
+        before = reopened.count()
+        with self.assertRaises(ValueError):
+            reopened.add('不可丢弃的条件', transfer={'capability': '缺少前提与失效边界'})
+        self.assertEqual(reopened.count(), before)
+        self.store.add('转换差异的适用条件', context='数据归档')
+        self.assertEqual(reopened.search(key)[0]['transfer'], transfer)
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
@@ -101,8 +122,7 @@ class ExperienceQualityTests(unittest.TestCase):
     def test_digest_catalog_contains_real_versioned_refs_but_no_credentials_or_answers(self):
         bb = Blackboard(Path(self.folder.name) / 'bb.db')
         self.addCleanup(bb.close)
-        bb.write(BlackboardLayer.TOPOLOGY, 'observation', {'kind': 'finding', 'type': 'fact',
-                 'text': '登录响应不同', 'evidence_state': 'observed'})
+        supported_observation(bb, '登录响应不同，只有有效账号对照时才能判读存在性')
         bb.write(BlackboardLayer.TOPOLOGY, 'answer', {'kind': 'finding', 'type': 'flag', 'text': 'secret-answer'})
         bb.write(BlackboardLayer.CREDENTIAL, 'password', {'value': 'secret-password'})
         bb.write(BlackboardLayer.RECON_CLUE, 'reply', {'clue_type': 'user_reply', 'text': 'private-reply'})
@@ -113,6 +133,56 @@ class ExperienceQualityTests(unittest.TestCase):
         self.assertNotIn('secret-', json.dumps(digest))
         self.assertNotIn('private-reply', json.dumps(digest))
 
+    def test_exclusion_preserves_original_and_blocks_every_model_read_path(self):
+        key = self.store.add('登录的危险泛化结论', tags=['登录'], source_session='sess-source', sources=[source()])
+        self.store.exclude(key, '来源只证明局部观察，不能排除整个认证面')
+        self.assertEqual(self.store.recall('登录'), [])
+        self.assertEqual(self.store.search(key), [])
+        self.assertEqual(self.store.lookup(key, source_validator=lambda source: True), [])
+        self.assertEqual(read_page(self.path)['total'], 0)
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(self.store.add('登录的危险泛化结论', tags=['登录'], source_session='sess-source',
+                                        sources=[source()]), '')
+        with closing(sqlite3.connect(self.path)) as conn:
+            text, refs = conn.execute('SELECT i.insight,q.sources FROM insights i JOIN insight_quality q '
+                                     'USING(insight_id) WHERE insight_id=?', (key,)).fetchone()
+        self.assertEqual(text, '登录的危险泛化结论')
+        self.assertEqual(json.loads(refs), [source()])
+
+    def test_generic_contest_terms_do_not_recall_unrelated_lessons(self):
+        self.store.add('不可恢复的附件分析结论', context='CTF 任务复盘', tags=['ctf', '复盘'],
+                       source_session='sess-source', sources=[source()])
+        self.assertEqual(self.store.recall('CTF Web 题目名称 描述 状态 执行'), [])
+        key = self.store.add('属性键按字面处理时，点号不展开', context='对象属性绑定', tags=['属性'],
+                             source_session='sess-source', sources=[source()])
+        self.assertEqual([item['insight_id'] for item in self.store.recall('百年继承：父类与属性')], [key])
+
+    def test_all_supporting_sources_must_still_be_valid(self):
+        self.store.add('登录行为与响应差异', tags=['登录'], source_session='sess-source',
+                       sources=[source(), {**source(), 'ref': 'topology:other@1'}])
+        self.assertEqual(self.store.recall('登录', source_validator=lambda item: item['ref'].endswith('observation@1')), [])
+
+    def test_projection_keeps_qualifiers_and_excludes_unreviewed_records(self):
+        relation = distilled_item('属性差异只适用于同一解析器')['transfer']
+        key = self.store.add('属性差异只适用于同一解析器', context='对象属性绑定', tags=['属性'],
+                             source_session='sess-source', sources=[source()], transfer=relation)
+        projected = format_insights(self.store.recall('属性'))[0]
+        self.assertIn(relation['preconditions'], projected)
+        self.assertIn(relation['failure_modes'], projected)
+        self.assertIn(key, projected)
+        self.assertEqual(format_insights([{'insight': '无依据的观点', 'quality_status': 'candidate'}]), [])
+
+    def test_complete_observation_keeps_late_boundary_in_distillation_input(self):
+        bb = Blackboard(Path(self.folder.name) / 'bb.db')
+        self.addCleanup(bb.close)
+        text = '属性解析观察：' + '中间证据' * 100 + '失效边界：切换实例后必须重新验证'
+        supported_observation(bb, text)
+        infra = SimpleNamespace(blackboard=bb, authorization=SimpleNamespace(
+            mode=SimpleNamespace(value='ctf'), src_platform='', target_description='fixture'))
+        digest = _distill_digest(infra, SimpleNamespace(), None, '属性', 'completed')
+        self.assertEqual(digest['evidence_catalog'][0]['summary'], text)
+        self.assertFalse(digest['evidence_catalog'][0]['truncated'])
+
     def test_runtime_checks_source_version_without_granting_or_reusing_old_authorization(self):
         workspace = Path(self.folder.name) / 'sessions' / 'sess-current'
         workspace.mkdir(parents=True)
@@ -120,12 +190,11 @@ class ExperienceQualityTests(unittest.TestCase):
         old.mkdir()
         bb = Blackboard(old / 'bb.db')
         self.addCleanup(bb.close)
-        bb.write(BlackboardLayer.TOPOLOGY, 'observation', {'kind': 'finding', 'type': 'fact',
-                 'text': '登录观察', 'evidence_state': 'observed'})
+        supported_observation(bb, '登录请求的已知账号与未知账号响应可稳定区分')
         self.store.add('登录观察', tags=['登录'], source_session='sess-source', sources=[source()])
         infra = SimpleNamespace(cfg=SimpleNamespace(workspace=SimpleNamespace(root=str(workspace)),
                                 experience=SimpleNamespace(recall_limit=6)), blackboard=None)
-        self.assertEqual(len(_recall_experience(infra, self.store, '登录')), 1)
+        self.assertEqual(_recall_experience(infra, self.store, '登录'), [])
         bb.write(BlackboardLayer.TOPOLOGY, 'observation', {'kind': 'finding', 'type': 'fact',
                  'text': '原观察有冲突', 'evidence_state': 'conflicting'})
         self.assertEqual(_recall_experience(infra, self.store, '登录'), [])
@@ -141,29 +210,39 @@ class ExperienceQualityTests(unittest.TestCase):
 
 
 class DistillSourceContractTests(unittest.IsolatedAsyncioTestCase):
-    async def test_single_existing_call_checks_refs_and_preserves_system_prompt(self):
+    async def test_one_call_requires_complete_relations_and_matching_quotes(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = ExperienceStore(Path(tmp) / 'experience.db')
             self.addCleanup(store.close)
-            catalog = [{'ref': 'topology:observation@1', 'summary': '登录响应不同', 'evidence_state': 'observed'}]
-            digest = {'outcome': 'completed', 'evidence_catalog': catalog, 'large_observation': '其他数据' * 5000}
-            response = SimpleNamespace(content=json.dumps({'insights': [
-                {'insight': '登录差异需要核验', 'tags': ['登录'], 'source_refs': ['topology:observation@1']},
-                {'insight': '捏造来源的登录结论', 'tags': ['登录'], 'source_refs': ['topology:invented@99']}
-            ]}))
+            valid = distilled_item('登录错误差异仅在同条件有效账号对照下有判读价值')
+            invalid = {**valid, 'insight': '捏造来源的登录结论', 'source_refs': ['topology:invented@99']}
+            no_boundary = {**valid, 'insight': '登录接口没有漏洞', 'transfer': {}}
+            catalog = [{'ref': 'topology:observation@1', 'summary': valid['source_quotes'][0],
+                        'evidence_state': 'supported'}]
+            response = SimpleNamespace(content=json.dumps({'insights': [valid, invalid, no_boundary]}))
             with patch('spiritscout.gateway.gateway.chat_decision', AsyncMock(return_value=response)) as call:
-                await _distill_experience(object(), store, digest, timeout_seconds=10, source_session='sess-source')
+                result = await _distill_experience(object(), store, {'evidence_catalog': catalog},
+                                                   timeout_seconds=10, source_session='sess-source')
             call.assert_awaited_once()
-            messages = call.call_args.args[1]
-            self.assertEqual(hashlib.sha256(messages[0]['content'].encode()).hexdigest(),
-                             'b5d58d77e59d6d6002e67bcea035f3018934ee3b98adddbf92781261ff7fc616')
-            self.assertLessEqual(len(messages[1]['content']), 8000)
-            visible = json.loads(messages[1]['content'])
-            self.assertIn('topology:observation@1', str(visible['evidence_catalog']))
-            self.assertEqual(len(store.recall('登录')), 1)
-            self.assertEqual(store.recall('登录')[0]['insight'], '登录差异需要核验')
-            self.assertEqual(set(store.recall('登录')[0]['sources'][0]), {'ref', 'source_session', 'evidence_state'})
-            self.assertEqual(store.count(), 2, 'unreferenced entries remain inspectable candidates')
+            self.assertEqual(store.count(), 1)
+            self.assertEqual(len(result['rejected']), 2)
+            self.assertLessEqual(len(call.call_args.args[1][1]['content']), 8000)
+            stored = store.recall('登录')[0]
+            self.assertEqual(stored['transfer'], valid['transfer'])
+            self.assertEqual(stored['sources'][0]['quote'], valid['source_quotes'][0])
+
+    async def test_no_observations_or_truncated_snapshots_never_call_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ExperienceStore(Path(tmp) / 'experience.db')
+            self.addCleanup(store.close)
+            with patch('spiritscout.gateway.gateway.chat_decision', AsyncMock()) as call:
+                for digest in ({'outcome': 'completed', 'tasks_recorded': 4},
+                               {'evidence_catalog': [{'ref': 'topology:old@1', 'summary': '截断的旧摘要',
+                                                     'truncated': True, 'evidence_state': 'supported'}]}):
+                    result = await _distill_experience(object(), store, digest, timeout_seconds=10,
+                                                       source_session='sess-source')
+                    self.assertEqual(result['insights'], 0)
+            call.assert_not_awaited()
 
 
 if __name__ == '__main__':

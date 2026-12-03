@@ -18,17 +18,16 @@ class BrowserDiagnosticTests(unittest.TestCase):
         text = "launch flags " * 2000 + "\nFATAL Socket path too long: /a/b/SingletonSocket"
         with tempfile.TemporaryDirectory() as temp:
             summary, metadata = compact_mcp_text("browser_tabs", text, failed=True, output_dir=Path(temp))
-            self.assertLess(len(summary), 500)
+            self.assertTrue(summary.startswith(metadata['failure_summary']))
+            self.assertIn(text, summary, '诊断不能替代或截掉真实失败日志')
             self.assertEqual(metadata["failure_kind"], "browser_temp_path_too_long")
             self.assertEqual(Path(metadata["raw_output_path"]).read_text(), text)
 
-    def test_large_success_retains_both_ends_and_retrievable_original(self) -> None:
-        text = "start\n" + "data " * 5000 + "\nimportant tail"
+    def test_large_success_retains_complete_result_and_retrievable_original(self) -> None:
+        text = "start\n" + "data " * 2500 + 'IMPORTANT-MIDDLE' + "data " * 2500 + "\nimportant tail"
         with tempfile.TemporaryDirectory() as temp:
             summary, metadata = compact_mcp_text("custom_tool", text, failed=False, output_dir=Path(temp))
-            self.assertIn("start", summary)
-            self.assertIn("important tail", summary)
-            self.assertLess(len(summary), 5500)
+            self.assertEqual(summary, text, '模型必须看到中间证据和可解析的完整结构')
             self.assertEqual(Path(metadata["raw_output_path"]).read_text(), text)
 
     def test_small_results_are_not_rewritten_or_stored(self) -> None:

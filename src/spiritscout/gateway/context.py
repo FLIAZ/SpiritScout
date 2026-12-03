@@ -31,6 +31,16 @@ FAILURE_ATTRIBUTION_GUIDANCE = (
     '重试说明对应的修正或条件变化；只延长等待、换文件名或复述旧推测不算已修复。'
 )
 
+EXPERIMENT_VALIDITY_GUIDANCE = (
+    '实验判读：区分原始观察、待验证解释与已排除路径。阴性结论仅适用于实际测试的输入、身份和条件。'
+    '错误凭据与匿名响应一致不能推出有效身份的页面也一致；候选键未命中不能证明真实凭据的校验方式。'
+    '没有信号时先区分业务阴性与测量失败：通道、阳性对照、采集时间、缓存新鲜度、完整性、'
+    '浏览器生命周期或脚本超时有缺口时保持 inconclusive，不据此封死整条路线。'
+    '返回内容重复不能证明永久缓存；区分工具明确标识的记录复用、上游响应未变和事件尚未到达。'
+    '已有原文直接复用；重试说明哪个条件变化或原测量缺陷得到修正。'
+    '静态文案、未使用的样式名和自己的测试内容只提供假设，不能证明隐藏功能或凭据必然存在。'
+)
+
 
 def ensure_execution_data_guidance(state: dict[str, Any], gateway: Any) -> None:
     """云端执行契约按独立版本追加；轻量模式保持原请求。"""
@@ -38,6 +48,7 @@ def ensure_execution_data_guidance(state: dict[str, Any], gateway: Any) -> None:
         return
     for version, guidance in (('execution_data_guidance_v1', EXECUTION_DATA_GUIDANCE),
                               ('failure_attribution_guidance_v1', FAILURE_ATTRIBUTION_GUIDANCE),
+                              ('experiment_validity_guidance_v1', EXPERIMENT_VALIDITY_GUIDANCE),
                               ('evidence_reuse_guidance_v1', EVIDENCE_REUSE_GUIDANCE)):
         if state.get(version):
             continue
@@ -77,7 +88,10 @@ _PROTECTED = {"constraints", "task_intent", "用户答复", "scope", "rules", "m
               "available_skills", "skill_context", "skill_observations",
               "authorization", "testing_rules", "user_replies",
               "competition_context", "platform_facts", "灵枢当前指令",
-              "active_tasks", "steering_status", "competition_status", "user_type_hints", "exploration_display"}
+              "active_tasks", "steering_status", "competition_status", "user_type_hints", "exploration_display",
+              'guidance_requests', 'research_updates', 'instruction_feedback', 'evidence_notes',
+              'existing_nodes', 'plan_history', 'conversation_refs', 'last_plan_result',
+              'current_plan_contract', 'mentor_hints', 'plan_evidence_changes', 'research_models', 'research_model'}
 
 
 def compact_json(payload: dict[str, Any], max_chars: int = 8000) -> str:
@@ -91,7 +105,9 @@ def compact_json(payload: dict[str, Any], max_chars: int = 8000) -> str:
         return encode(result)
     reduced: dict[str, Any] = {}
 
-    def shrink(value: Any) -> tuple[Any, bool]:
+    def shrink(value: Any, path: tuple = ()) -> tuple[Any, bool]:
+        if path == ('progress', 'tasks'):
+            return value, False  # 在途任务身份与状态属于控制信息，不能只留下部分执行者。
         if isinstance(value, str) and len(value) > 1:
             return value[:max(1, len(value) // 2)], True
         if isinstance(value, list) and len(value) > 1:
@@ -100,11 +116,11 @@ def compact_json(payload: dict[str, Any], max_chars: int = 8000) -> str:
             for key in sorted(value, key=lambda k: len(encode(value[k])), reverse=True):
                 if key in _PROTECTED:
                     continue
-                smaller, changed = shrink(value[key])
+                smaller, changed = shrink(value[key], (*path, key))
                 if changed:
                     return {**value, key: smaller}, True
         if isinstance(value, list) and value:
-            smaller, changed = shrink(value[0])
+            smaller, changed = shrink(value[0], (*path, 0))
             if changed:
                 return [smaller], True
         return value, False
@@ -116,7 +132,7 @@ def compact_json(payload: dict[str, Any], max_chars: int = 8000) -> str:
             if key in _PROTECTED or key == "_context_projection":
                 continue
             value = result[key]
-            smaller, changed = shrink(value)
+            smaller, changed = shrink(value, (key,))
             if not changed:
                 continue
             reduced.setdefault(key, {"original_chars": len(encode(value)),
@@ -215,14 +231,6 @@ def shared_context(blackboard: Any) -> dict[str, Any]:
     out = business_digest(context[0], version=context[1]) if context else {}
     replies = blackboard.query(BlackboardLayer.RECON_CLUE, limit=8,
                                data_filter=("clue_type", "user_reply"))
-    history_policy = blackboard.read(BlackboardLayer.TOPOLOGY, "history-policy") or {}
-    project_memory = blackboard.read(BlackboardLayer.TOPOLOGY, "project-memory") or {}
-    if not (history_policy.get("on_demand") or project_memory.get("history_on_demand")):
-        historical = blackboard.read(BlackboardLayer.TOPOLOGY, "historical-assets")
-        if historical:
-            out["historical_assets"] = historical
-        if project_memory:
-            out["project_memory"] = project_memory
     if replies:
         out["user_replies"] = [{"record_id": rec["record_id"], "version": rec["version"],
                                 "question": rec["data"].get("detail", ""),

@@ -119,6 +119,32 @@ class InstallScriptTests(unittest.TestCase):
         self.assertFalse((self.root / "configs/system.yaml").exists())
         self.assertFalse((self.root / "configs/models.yaml").exists())
 
+    def test_python_minor_change_restores_installation_without_deleting_old_packages(self) -> None:
+        self.assert_success(self.install())
+        root = self.root / '.venv'
+        config = root / 'pyvenv.cfg'
+        old_version = f'{sys.version_info.major}.{sys.version_info.minor - 1}'
+        config.write_text('\n'.join(
+            f'version = {old_version}.0' if line.startswith('version =') else line
+            for line in config.read_text().splitlines()) + '\n')
+        current = root / f'lib/python{sys.version_info.major}.{sys.version_info.minor}'
+        old = root / f'lib/python{old_version}'
+        current.rename(old)
+        marker = old / 'site-packages/retained-fixture'
+        marker.write_bytes(b'old packages preserved')
+
+        result = self.install()
+        self.assert_success(result)
+        self.assertIn('Python 小版本已变化', result.stdout)
+        self.assertEqual(marker.read_bytes(), b'old packages preserved')
+        probe = subprocess.run(
+            [str(root / 'bin/python'), '-c',
+             'import installation_probe; print(installation_probe.VALUE)'],
+            cwd=self.root.parent, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), 'installed')
+
     def test_existing_environment_without_pip_is_repaired_and_checked(self) -> None:
         venv.EnvBuilder(with_pip=False).create(self.root / ".venv")
         # 已有第三方包的依赖冲突应被 pip check 报出，不能假报安装成功。

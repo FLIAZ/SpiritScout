@@ -215,7 +215,8 @@ class LiteLLMBackend(ChatBackend):
             return await self._complete_responses(
                 entry, messages,
                 temperature=temperature, max_tokens=max_tokens, timeout=timeout,
-                tools=tools, tool_choice=tool_choice, reasoning_effort=reasoning_effort)
+                tools=tools, tool_choice=tool_choice, reasoning_effort=reasoning_effort,
+                on_delta=on_delta)
         return await self._complete_chat(
             entry, messages,
             temperature=temperature, max_tokens=max_tokens, timeout=timeout,
@@ -480,6 +481,7 @@ class LiteLLMBackend(ChatBackend):
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | None = None,
         reasoning_effort: str = "",
+        on_delta: DeltaCallback | None = None,
     ) -> dict[str, Any]:
         litellm = await load_litellm()
 
@@ -565,7 +567,83 @@ class LiteLLMBackend(ChatBackend):
             kwargs["reasoning"] = {"effort": reasoning_effort}
             kwargs.pop("temperature", None)  # 推理档与采样温度互斥
 
+        if on_delta is not None:
+            kwargs["stream"] = True
+            # LiteLLM 把未收录模型当作不支持原生流，先整包请求再伪造增量。
+            # 自定义 Responses 端点应实际发送 stream，由端点明确报告支持情况。
+            model = kwargs["model"].removeprefix("openai/")
+            if model not in litellm.model_cost and kwargs["model"] not in litellm.model_cost:
+                litellm.register_model({kwargs["model"]: {
+                    "litellm_provider": "openai", "supports_native_streaming": True}})
+        started = time.perf_counter()
         resp = await tracked_request(litellm.aresponses, **kwargs)
+        if on_delta is not None:
+            return await self._consume_responses_stream(resp, on_delta, started=started)
+        return self._parse_responses(resp)
+
+    async def _consume_responses_stream(
+        self, stream: Any, on_delta: DeltaCallback, *, started: float,
+    ) -> dict[str, Any]:
+        parts: dict[str, list[str]] = {"text": [], "reasoning": []}
+        first_delta_ms = None
+        response = None
+        tool_names: dict[int, str] = {}
+        try:
+            async for event in stream:
+                kind = getattr(event, "type", "")
+                delta = getattr(event, "delta", "")
+                channel = {"response.output_text.delta": "text",
+                           "response.reasoning_summary_text.delta": "reasoning",
+                           "response.reasoning_text.delta": "reasoning"}.get(kind)
+                if channel and isinstance(delta, str) and delta:
+                    if first_delta_ms is None:
+                        first_delta_ms = round((time.perf_counter() - started) * 1000, 1)
+                    parts[channel].append(delta)
+                    await emit_delta(on_delta, channel, delta)
+                elif kind == "response.output_item.added":
+                    item = getattr(event, "item", None)
+                    if getattr(item, "type", "") == "function_call":
+                        tool_names[event.output_index] = getattr(item, "name", "")
+                elif kind == "response.function_call_arguments.delta" and delta:
+                    if first_delta_ms is None:
+                        first_delta_ms = round((time.perf_counter() - started) * 1000, 1)
+                    index = getattr(event, "output_index", 0)
+                    await emit_delta(on_delta, "tool_call", json.dumps(
+                        {"index": index, "name": tool_names.get(index, ""), "fragment": delta},
+                        ensure_ascii=False))
+                elif kind in {"response.completed", "response.incomplete"}:
+                    response = event.response
+                    if (trace := current_attempt_trace.get()) is not None:
+                        trace.usage(getattr(response, "usage", None))
+                elif kind in {"error", "response.failed"}:
+                    error = (getattr(event, "error", None)
+                             or getattr(getattr(event, "response", None), "error", None))
+                    message = getattr(error, "message", None) or getattr(event, "message", None) or kind
+                    raise RuntimeError(f"Responses 流式调用失败: {message}")
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
+        if response is None:
+            raise RuntimeError("Responses 流在完成事件前结束，未收到最终响应")
+        result = self._parse_responses(response)
+        # 完成事件是最终产物的权威来源；仅补发尚未收到的正文，避免重复显示。
+        for channel, field in (("text", "content"), ("reasoning", "reasoning")):
+            sent = "".join(parts[channel])
+            text = result[field]
+            if text.startswith(sent) and text[len(sent):]:
+                if first_delta_ms is None:
+                    first_delta_ms = round((time.perf_counter() - started) * 1000, 1)
+                await emit_delta(on_delta, channel, text[len(sent):])
+            if not text:
+                result[field] = sent
+        if (trace := current_attempt_trace.get()) is not None:
+            trace.finish("completed")
+        result["first_delta_ms"] = first_delta_ms
+        return result
+
+    @staticmethod
+    def _parse_responses(resp: Any) -> dict[str, Any]:
         # 响应结构：output items（message/reasoning/function_call…），文本在
         # message 项的 content output_text 块；output_text 为便捷聚合属性
         content = str(getattr(resp, "output_text", "") or "")
@@ -797,6 +875,17 @@ class MockBackend(ChatBackend):
                 role = line.split(":", 1)[1].strip()
                 break
 
+        if role == 'investigation':
+            data = extract_json(user) or {}
+            tactics = data.get('available_tactics') or {}
+            challenges = (data.get('competition_context') or {}).get('challenges') or []
+            nodes = []
+            if not data.get('existing_nodes') and tactics:
+                nodes = [{'tactic': next(iter(tactics)), 'title': 'mock：验证给定目标',
+                          **({'challenge_id': str(challenges[0]['id'])} if challenges else {})}]
+            return json.dumps({'action': 'continue' if nodes else 'finish',
+                               'reason': 'mock：按已配置夹具处理调查', 'reply': 'mock：已处理当前请求。',
+                               'dag_nodes': nodes}, ensure_ascii=False)
         if role == "meta_planner":
             return json.dumps(
                 {

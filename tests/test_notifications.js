@@ -60,6 +60,18 @@ async function main() {
   assert.match(ctl.error(), /读取失败/);
   assert.equal(ctl.snapshot().items.length, 3, "读取失败保留上次快照");
 
+  fail = false;
+  current = true;
+  items = [...items, {id: "found-flag", session_id: "session-three", type: "flag_found"},
+    {id: "confirmed-vuln", session_id: "session-three", type: "vulnerability_confirmed"}];
+  await ctl.check();
+  assert.equal(sent.length, 3, "当前会话的成果也立即弹系统通知");
+  await ctl.check();
+  assert.equal(sent.length, 3, "重复读取同一成果不重复通知");
+  await create(options).check();
+  assert.equal(sent.length, 3, "刷新后不重复通知成果");
+  current = false;
+
   const blocked = create({...options, storage: {getItem() { throw new Error(); }, setItem() { throw new Error(); }}});
   blocked.setSystemEnabled(false);
   assert.equal(blocked.systemEnabled(), false, "存储不可用时仍保留本次选择");

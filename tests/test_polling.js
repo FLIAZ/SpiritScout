@@ -4,17 +4,20 @@ const fs = require('node:fs'), vm = require('node:vm'), path = require('node:pat
 const context = vm.createContext(require('./helpers/i18n').context({}));
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/spiritscout/web/static/js/polling.js'), 'utf8'), context);
 (async () => {
-  let time=0, timer, list=0, state=0, visible=true, session=true;
+  let time=0, timer, list=0, state=0, notifications=0, visible=true, session=true;
   const scheduler=vm.runInContext('ConsolePolling',context).create({
     now:()=>time, later:fn=>{timer=fn;return 1;}, cancel:()=>{timer=null;},
-    refreshList:()=>list++, refreshState:()=>state++, isVisible:()=>visible,
+    refreshList:()=>list++, refreshState:()=>state++, refreshNotify:()=>notifications++, isVisible:()=>visible,
     isSession:()=>session, isRunning:()=>true});
   const advance=async seconds=>{for(let i=0;i<seconds;i++){time+=1000;timer?.();await Promise.resolve();}};
   scheduler.start(); await advance(15);
   assert.equal(list,3,'列表每 5 秒一次，不叠加会话轮询');
   assert.equal(state,5,'活动状态每 3 秒兜底');
+  assert.equal(notifications,3,'成果通知每 5 秒检查，不等待任务结束');
   scheduler.stateRequested(); time+=2000;timer();await Promise.resolve();assert.equal(state,5);
+  const beforeHidden=notifications;
   visible=false;await advance(10);assert.equal(list,3,'隐藏后降频');
+  assert.equal(notifications,beforeHidden+2,'后台继续每 5 秒检查成果通知');
   visible=true;scheduler.wake();await Promise.resolve();assert.equal(list,4);assert.equal(state,6);
   session=false;await advance(15);assert.equal(list,7);assert.equal(state,6,'离开会话后不轮询旧状态');
   scheduler.stop();await advance(40);assert.equal(list,7);

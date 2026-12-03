@@ -545,11 +545,13 @@ class SessionExecution:
             and self.plan.mission
         ):
             self.manager._set_phase(self.session, "platform_profile", self.audit)
+            access_plan: dict = {}
             found = await _llm_extract_platform(
                 self.cfg,
                 self.models,
                 self.scope_mission if self.continuation_handled else self.plan.mission,
                 self.audit,
+                access_plan=access_plan,
             )
             if found and self.mode == RunMode.COMPETITION:
                 from spiritscout.ctf.platform_discovery import (
@@ -571,7 +573,8 @@ class SessionExecution:
                         },
                     )
                     found = None
-            if not found and self.mode == RunMode.COMPETITION:
+            if (not found and self.mode == RunMode.COMPETITION
+                    and access_plan.get('method') not in {'cli', 'browser'}):
                 entry_urls, _ = extract_targets(
                     self.scope_mission
                     if self.continuation_handled

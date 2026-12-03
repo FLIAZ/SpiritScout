@@ -593,7 +593,8 @@ class ScannerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary["rounds_executed"], 1)
                 self.assertEqual(self.bb.read(BlackboardLayer.TASK_STATE, 'scanner-control')['status'], 'closed')
                 self.assertTrue(any(row['data']['status'] == 'cancelled'
-                                    for row in self.bb.query(BlackboardLayer.TASK_STATE)))
+                                    for row in self.bb.query(BlackboardLayer.TASK_STATE, data_filter=('agent_type', 'scanner'))))
+                self.assertIsNotNone(self.bb.read(BlackboardLayer.TASK_STATE, 'research-efficiency'))
 
     async def test_start_is_concurrent_and_close_cancels_waiting_worker(self):
         infra = self.infra()

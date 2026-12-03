@@ -21,6 +21,7 @@ const metrics = {
 };
 const context = vm.createContext(require('./helpers/i18n').context({
   S: state, $: () => box, api: async () => metrics,
+  document: {addEventListener() {}},
   esc: value => String(value), toast: () => {}, MODE_CN:{}, STATUS_CN:{},
 }));
 const coreSource=fs.readFileSync(require("node:path").join(__dirname,"../src/spiritscout/web/static/js/core.js"),"utf8");

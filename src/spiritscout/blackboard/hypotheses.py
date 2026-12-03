@@ -108,6 +108,7 @@ def upsert(blackboard: Any, *, claim: str, subject: str, test_type: str,
            expected_signal: str = "", counter_signal: str = "",
            next_minimal_experiment: str = "", stop_condition: str = "",
            technical_basis: dict[str, Any] | None = None,
+           revalidate_reason: str = "",
            actor: str, agent_type: AgentType,
            _allow_retry: bool = True) -> dict[str, Any]:
     """按 subject+test_type+claim 创建稳定假设，重复发现合并证据而非复制节点。"""
@@ -119,6 +120,19 @@ def upsert(blackboard: Any, *, claim: str, subject: str, test_type: str,
     record_id = _record_id(clean_subject, clean_type, clean_claim)
     current = blackboard.read_versioned(BlackboardLayer.TOPOLOGY, record_id)
     old, version = current if current else ({}, 0)
+    if not isinstance(revalidate_reason, str) or len(revalidate_reason) > 500:
+        raise ValueError("revalidate_reason 须为最多 500 字符的文本")
+    revalidate_reason = revalidate_reason.strip()
+    merged_evidence = _latest_refs(old.get("evidence_refs", []), evidence_refs or [])
+    reopen = bool(revalidate_reason and old.get("state") in {"refuted", "exhausted"})
+    closed_basis = _latest_refs([], old.get("closure_evidence_refs", old.get("evidence_refs", [])))
+    if reopen:
+        proposed_basis = merge_versioned_refs(closed_basis, evidence_refs or [],
+                                             limit=len(closed_basis) + len(evidence_refs or []))
+        if proposed_basis == closed_basis:
+            raise ValueError("重开假设须提供新增或修订的证据引用，不能重复原实验")
+        # 长期记录已有 32 条引用时，也要保留触发本次重开的新依据。
+        merged_evidence = _latest_refs(evidence_refs or [], old.get("evidence_refs", []))
     basis = technical_basis if isinstance(technical_basis, dict) else {}
     clean_basis = {
         key: ([str(item)[:160] for item in value[:20] if isinstance(item, str)]
@@ -128,13 +142,14 @@ def upsert(blackboard: Any, *, claim: str, subject: str, test_type: str,
         and isinstance(value, (str, list))
     }
     card = {
+        **old,
         "kind": "exploration", "node_type": "hypothesis",
         "hypothesis_contract": True, "hypothesis_id": record_id,
         "text": clean_claim, "subject": clean_subject, "test_type": clean_type,
-        "state": str(old.get("state") or "open"),
-        "reason": str(old.get("reason") or "")[:500],
+        "state": "investigating" if reopen else str(old.get("state") or "open"),
+        "reason": revalidate_reason if reopen else str(old.get("reason") or "")[:500],
         "asset_refs": _latest_refs(old.get("asset_refs", []), asset_refs or []),
-        "evidence_refs": _latest_refs(old.get("evidence_refs", []), evidence_refs or []),
+        "evidence_refs": merged_evidence,
         "parent_refs": list(old.get("parent_refs") or [])[:16],
         "expected_signal": str(expected_signal or old.get("expected_signal") or "")[:500],
         "counter_signal": str(counter_signal or old.get("counter_signal") or "")[:500],
@@ -147,6 +162,14 @@ def upsert(blackboard: Any, *, claim: str, subject: str, test_type: str,
         "created_at": old.get("created_at") or _now(),
         "updated_at": _now(),
     }
+    if old.get("state") in {"refuted", "exhausted"} and "closure_evidence_refs" not in old:
+        card["closure_evidence_refs"] = closed_basis
+    if reopen:
+        card["attempts"] = [*card["attempts"], {
+            "task_id": "", "state": "investigating", "outcome": "revalidation",
+            "reason": revalidate_reason, "at": card["updated_at"],
+            "evidence_refs": _latest_refs([], evidence_refs or []),
+        }][-20:]
     stable = {key: value for key, value in card.items() if key != "updated_at"}
     if old and all(old.get(key) == value for key, value in stable.items()):
         return {**old, "hypothesis_ref": hypothesis_ref(record_id, version)}
@@ -164,6 +187,7 @@ def upsert(blackboard: Any, *, claim: str, subject: str, test_type: str,
             expected_signal=expected_signal, counter_signal=counter_signal,
             next_minimal_experiment=next_minimal_experiment, stop_condition=stop_condition,
             technical_basis=technical_basis, actor=actor, agent_type=agent_type,
+            revalidate_reason=revalidate_reason,
             _allow_retry=False,
         )
     return {**card, "hypothesis_ref": hypothesis_ref(record_id, new_version)}
@@ -181,7 +205,14 @@ def transition(blackboard: Any, ref: str, *, state: str, reason: str,
         raise ValueError("hypothesis_ref 不存在或不是漏洞假设")
     record_id, old, version = resolved
     old_state = str(old.get("state") or "open")
-    if state not in ALLOWED_TRANSITIONS.get(old_state, set()):
+    closed_basis = _latest_refs([], old.get('closure_evidence_refs', old.get('evidence_refs', [])))
+    # 模型已给出新支持信号时不强迫另开一次“重开”操作；旧依据重复不改变终态。
+    fresh_support = (old_state in {'refuted', 'exhausted'} and state == 'supported'
+                     and outcome in {'supporting_signal', 'independently_confirmed'}
+                     and isinstance(reason, str) and bool(reason.strip())
+                     and merge_versioned_refs(closed_basis, evidence_refs or [],
+                                              limit=len(closed_basis) + len(evidence_refs or [])) != closed_basis)
+    if state not in ALLOWED_TRANSITIONS.get(old_state, set()) and not fresh_support:
         raise ValueError(f"漏洞假设不能从 {old_state} 转换为 {state}")
     now = _now()
     attempts = list(old.get("attempts") or [])
@@ -197,11 +228,14 @@ def transition(blackboard: Any, ref: str, *, state: str, reason: str,
         assigned.append(str(task_id)[:100])
     data = {
         **old, "state": state, "reason": str(reason)[:500],
-        "evidence_refs": _latest_refs(old.get("evidence_refs", []), evidence_refs or []),
+        "evidence_refs": (_latest_refs(evidence_refs or [], old.get('evidence_refs', [])) if fresh_support
+                          else _latest_refs(old.get("evidence_refs", []), evidence_refs or [])),
         "assigned_tasks": assigned[-20:], "attempts": attempts[-20:], "updated_at": now,
     }
     if state == "supported" and not data.get("first_supported_at"):
         data["first_supported_at"] = now
+    if state in {"refuted", "exhausted"}:
+        data["closure_evidence_refs"] = data["evidence_refs"]
     try:
         new_version = blackboard.write(
             BlackboardLayer.TOPOLOGY, record_id, data, agent_type=agent_type,

@@ -39,6 +39,7 @@ def _read_state(session: Session) -> dict[str, Any]:
     查询配方复用 monitor.panel 的只读组合（层计数 / TASK_STATE / VULN /
     flags.json），输出 JSON 而非文本面板。
     """
+    from spiritscout.ctf.execution_plan import view as plan_view
     from spiritscout.tools.journal import read_recovery_view
     from spiritscout.web.exploration_stages import read_public_stages
     from spiritscout.web.process_graph import project_blackboard
@@ -63,9 +64,11 @@ def _read_state(session: Session) -> dict[str, Any]:
         "ring": session.ring.snapshot(),
         "user_opinions": session.opinions[-8:],
         "round_views": run_summary.get("round_views", []),
+        "execution_style": run_summary.get('execution_style', ''),
         "decision_rounds": max(len(run_summary.get("round_views", [])),
                                run_summary.get("rounds_executed", 0) if type(run_summary.get("rounds_executed")) is int else 0),
         "model_usage": live_usage or run_summary.get("model_usage"),
+        'research_efficiency': run_summary.get('research_efficiency'),
         "verify": session.summary.get("verify"),
         "business_context": None,
         "testing_opportunities": {},
@@ -75,13 +78,36 @@ def _read_state(session: Session) -> dict[str, Any]:
     if not session.bb_path.exists():
         # 黑板未建（排队中）：终态摘要兜底（重开历史会话）
         state["topology"]["dag_nodes"] = run_summary.get("dag_nodes", [])
+        state['research_plan'] = plan_view(None)
         return state
     bb = Blackboard(session.bb_path, bus=None, readonly=True)
     try:
         state["topology"]["process"] = project_blackboard(bb)
         # 主控轮次在派发前已落盘，不等整轮所有并行任务结束才有数值。
         dag_state = bb.read(BlackboardLayer.TASK_STATE, 'dag-snapshot') or {}
-        if type(dag_state.get('round')) is int and dag_state['round'] >= 0:
+        metric_state = bb.read(BlackboardLayer.TASK_STATE, 'research-efficiency') or {}
+        state['research_efficiency'] = metric_state.get('research_efficiency', state['research_efficiency'])
+        state['topology']['dag_nodes'] = dag_state.get('dag_snapshot', run_summary.get('dag_nodes', []))
+        if session.mode == 'competition':
+            from spiritscout.competition import catalog
+
+            info = catalog.header(bb)
+            if info:
+                # 平台快照可能早于显式导入；合并实际完成回执，不能让旧快照遮住新增题号。
+                progress = state['challenge_progress'] or {}
+                solved = list(dict.fromkeys([*info.get('solved_ids', []), *progress.get('solved_ids', [])]))
+                solved_set = set(solved)
+                unsolved = [cid for cid in dict.fromkeys([
+                    *info.get('unsolved_ids', []), *progress.get('unsolved_ids', [])]) if cid not in solved_set]
+                state['challenge_progress'] = {**progress,
+                    'total_challenges': len(solved) + len(unsolved),
+                    'solved_ids': solved, 'unsolved_ids': unsolved,
+                    'catalog_complete': info['complete'], 'expected_total': info.get('expected_total')}
+        if dag_state.get('execution_style') == 'continuous':
+            state['execution_style'] = 'continuous'
+            state['investigation'] = dag_state.get('investigation', {})
+        if (state['execution_style'] != 'continuous'
+                and type(dag_state.get('round')) is int and dag_state['round'] >= 0):
             state['decision_rounds'] = max(state['decision_rounds'], dag_state['round'] + 1)
         for layer in BlackboardLayer:
             state["layers"][layer.value] = bb.count(layer)
@@ -89,7 +115,8 @@ def _read_state(session: Session) -> dict[str, Any]:
             data = rec["data"]
             if "dag_snapshot" in data:
                 # 主 Agent 每轮落盘的 DAG 快照（拓扑数据源，非任务记录）
-                state["topology"]["dag_nodes"] = data["dag_snapshot"]
+                if not dag_state:
+                    state["topology"]["dag_nodes"] = data["dag_snapshot"]
                 continue
             if data.get('kind') == 'scanner_control':
                 state['scanner'] = data
@@ -104,6 +131,7 @@ def _read_state(session: Session) -> dict[str, Any]:
                 state['decision_rounds'] = max(state['decision_rounds'], t['round_no'] + 1)
             state["tasks"].append({
                 "task_id": t.get("task_id"), "task_type": t.get("task_type"),
+                "parent_task_id": (t.get("payload") or {}).get("parent_task_id", ""),
                 "title": (t.get("payload") or {}).get("node_title", ""),
                 "agent_type": t.get("agent_type"), "status": t.get("status"),
                 "round_no": t.get("round_no"),
@@ -123,6 +151,7 @@ def _read_state(session: Session) -> dict[str, Any]:
             })
             state["topology"]["tasks"].append({
                 "task_id": t.get("task_id"), "task_type": t.get("task_type"),
+                "parent_task_id": (t.get("payload") or {}).get("parent_task_id", ""),
                 "delegation": data.get('delegation'),
                 "agent_type": t.get("agent_type"), "status": t.get("status"),
                 "round_no": t.get("round_no"),
@@ -219,6 +248,7 @@ def _read_state(session: Session) -> dict[str, Any]:
                     for f in flags[:50]
                 ],
             }
+        state['research_plan'] = plan_view(bb)
     finally:
         bb.close()
     # 黑板保留历次续传记录；状态页以当前 DAG 为准，历史任务仍可在审计中查。
@@ -228,6 +258,14 @@ def _read_state(session: Session) -> dict[str, Any]:
         for task_id in node.get("task_ids", [])
     }
     if current_task_ids:
+        # 派生任务不直接挂在 DAG 节点上，但仍属于当前任务树；历史兄弟任务不混入。
+        descendants = {str(task.get('task_id')): str(task.get('parent_task_id') or '')
+                       for task in state['tasks']}
+        while True:
+            children = {task_id for task_id, parent in descendants.items() if parent in current_task_ids}
+            if children <= current_task_ids:
+                break
+            current_task_ids.update(children)
         state["tasks"] = [
             task for task in state["tasks"]
             if str(task.get("task_id")) in current_task_ids

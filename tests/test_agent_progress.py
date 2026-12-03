@@ -136,6 +136,13 @@ class AgentProgressTests(unittest.TestCase):
         from spiritscout.gateway.context import estimate_input_tokens
         self.assertLess(estimate_input_tokens([{'role': 'user', 'content': INLINE_DISCOVERY_GUIDANCE}]), 650)
 
+    def test_mechanism_metadata_remains_available_without_leaking_into_public_prose(self):
+        raw = '归档处理链已明确。\n' + json.dumps({'exploration': {'intent': '确认转换规则', 'attempt': '读取中性样本',
+              'mechanism': {'objective': '还原归档结果', 'remaining_unknowns': ['转换规则']}}}, ensure_ascii=False)
+        result = parse_public_progress(raw)
+        self.assertEqual(result['text'], '归档处理链已明确。')
+        self.assertEqual(result['exploration']['mechanism']['remaining_unknowns'], ['转换规则'])
+
     def test_public_formats_match_browser_fixtures_and_persist_explicit_semantics(self):
         cases = json.loads((Path(__file__).parent / 'fixtures/public_progress.json').read_text())
         for case in cases:

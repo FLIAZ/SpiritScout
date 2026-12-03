@@ -1,4 +1,4 @@
-"""主 Agent 的规划、汇聚与复盘；保留原提示词、消息构造和收敛语义。"""
+"""主 Agent 的规划、汇聚与复盘，复用统一研究契约和任务 DAG。"""
 from __future__ import annotations
 
 import copy
@@ -9,6 +9,7 @@ from typing import Any
 
 from spiritscout.agents.master.contracts import TACTIC_AGENT_MAP, MasterState
 from spiritscout.agents.master.dag import TaskDAG
+from spiritscout.agents.master.research_plan import GUIDANCE as RESEARCH_PLAN_CONTRACT
 from spiritscout.agents.profiles import agent_system_prompt, get_profile
 from spiritscout.core.exceptions import SpiritScoutError
 from spiritscout.core.ids import new_id
@@ -41,6 +42,11 @@ SRC_PLAN_CONTRACT = (
     '已有假设续作时复用引用；机会排序、能力候选和收益统计只辅助判断，不限制探索。'
     '新节点可用 tactic@序号；不重复在途任务，结合实际证据判断是否续作、换路或收口。'
     '工具故障、缺少条件和暂时未发现漏洞不代表目标安全。'
+    '结束前复核 api_coverage：发现接口不等于已测，只有有效实验才能形成结论；'
+    '身份不匹配、缺证据、部分脚本和受阻项是缺口，不是安全证明。'
+    '收口时在 reason 说明剩余缺口及为何接受；有价值且可执行的缺口可续作，'
+    '无条件推进时如实交接受阻，不为了覆盖率数字重复同一实验。'
+    + RESEARCH_PLAN_CONTRACT +
     '仅在需要用户提供关键输入或裁定授权时提问，同时推进不依赖答复的工作。'
 )
 
@@ -86,6 +92,10 @@ class MasterPlanning:
         assert ctx.audit is not None
         await self._gate_wait()
         dag = live_dag if live_dag is not None else TaskDAG.from_dict(state["dag"])
+        from spiritscout.agents.master.research_plan import refresh_evidence
+
+        if refresh_evidence(dag, getattr(ctx, 'blackboard', None)):
+            state = {**state, 'dag': dag.to_dict()}
         round_no = state["round_no"]
         plan_source = "llm"
 
@@ -101,7 +111,8 @@ class MasterPlanning:
             rejected_reason = ""
             try:
                 result = dag.upsert_from_plan(
-                    self._resolve_plan_challenges(plan.get("dag_nodes", [])), round_no)
+                    self._resolve_plan_challenges(plan.get("dag_nodes", [])), round_no,
+                    updates=plan.get('plan_updates', []))
             except SpiritScoutError as exc:
                 # 计划不可落图（未知依赖/成环）：明确落痕后回退规则计划，
                 # 不让一次坏规划卡死整轮
@@ -126,7 +137,7 @@ class MasterPlanning:
                 "new_nodes": [n.node_id for n in result.created],
                 "skipped_nodes": self._skip_digest(result.skipped),
                 "analysis": plan.get("analysis", "")[:500]})
-        else:
+        elif ctx.extra.get('execution_style') != 'continuous':
             ctx.audit.log("decision.change", self.agent_id,
                           {"action": "meta_plan", "round": round_no,
                            "source": "continue" if not event_changed else "event_pending",
@@ -143,6 +154,11 @@ class MasterPlanning:
         deferred_ids = {cid for cid, item in self._challenge_states(dag).items()
                         if item["deferred"]}
         for node in dag.ready_nodes():
+            if (state.get('_dispatch_user_revision') is not None
+                    and state['_dispatch_user_revision'] != self._user_input_revision()):
+                dag.mark(node.node_id, TaskStatus.CANCELLED)
+                node.meta['cancel_reason'] = '用户要求已变化，旧派工未执行'
+                continue
             # 重攻节点战术名带 @轮次 后缀（同题换角度再攻），按基名解析归属
             mapping = (tactic_map.get(node.tactic)
                        or tactic_map.get(node.tactic.split("@", 1)[0]))
@@ -200,12 +216,21 @@ class MasterPlanning:
                     continue
                 challenge = provisioned
                 self._approve_platform_target(challenge)
+                if (state.get('_dispatch_user_revision') is not None
+                        and state['_dispatch_user_revision'] != self._user_input_revision()):
+                    dag.mark(node.node_id, TaskStatus.CANCELLED)
+                    node.meta['cancel_reason'] = '供给期间用户要求已变化，未启动旧执行者'
+                    continue
             if challenge:
                 node.meta["challenge"] = challenge
             task = Task(
                 task_id=new_id("task"), task_type=task_type,
                 target=self._task_target(node, challenge, str(state["target"])),
                 agent_type=agent_type, round_no=round_no,
+                reasoning_effort=str(node.meta.get('reasoning_effort') or '')
+                if self.ctx.extra.get('execution_style') == 'continuous' else '',
+                max_routes=node.meta.get('max_routes')
+                if self.ctx.extra.get('execution_style') == 'continuous' else None,
                 parent_dag_node=node.node_id,
                 payload={"tactic": node.tactic, "technique": node.technique or "",
                          "node_title": node.title,
@@ -213,11 +238,13 @@ class MasterPlanning:
                          "followup_goal": bool(self.ctx.extra.get("followup_goal")),
                          "execution_recovery": self.ctx.extra.get("execution_recovery", {}),
                          "rules": self._rules(),
-                         "platform_handoff": self._platform_handoff(platform, challenge),
+                         "platform_handoff": self._platform_handoff(platform, challenge) or (
+                             {'source': 'runtime_catalog', 'challenge_id': str(challenge.get('id', '')),
+                              'context': (ctx.extra.get('competition_context') or {}).get('platform_handoff', '')}
+                             if challenge and ctx.extra.get('catalog_version') else {}),
                          "continue_from": copy.deepcopy(node.meta.get("continue_from") or {}),
                          "investigation_contract": copy.deepcopy(
                              node.meta.get("investigation_contract") or {}),
-                         "recent_experience": (self.ctx.extra.get("recent_experience") or [])[-3:],
                          # 题级事实深拷贝注入：同一赛题的多个任务各持副本，
                          # 一方的运行期改写不污染其他方向/其他轮次
                          "challenge": copy.deepcopy(challenge) if challenge else None},
@@ -277,6 +304,10 @@ class MasterPlanning:
         assert ctx.audit is not None
         await self._gate_wait()
         dag = TaskDAG.from_dict(state["dag"])
+        from spiritscout.agents.master.research_plan import refresh_evidence
+
+        refresh_evidence(dag, getattr(ctx, 'blackboard', None))
+        state = {**state, 'dag': dag.to_dict()}
         view = state["round_views"][-1]
         next_round = state["round_no"] + 1
 
@@ -321,10 +352,11 @@ class MasterPlanning:
                     if node.status in (TaskStatus.PENDING, TaskStatus.DISPATCHED):
                         dag.mark(node.node_id, TaskStatus.CANCELLED)
                         node.meta["cancel_reason"] = stop_reason
-            elif llm_decision.get("dag_nodes"):
-                nodes = self._filter_plannable(llm_decision["dag_nodes"])
+            elif llm_decision.get("dag_nodes") or llm_decision.get('plan_updates'):
+                nodes = self._filter_plannable(llm_decision.get('dag_nodes', []))
                 try:
-                    result = dag.upsert_from_plan(self._resolve_plan_challenges(nodes), next_round)
+                    result = dag.upsert_from_plan(self._resolve_plan_challenges(nodes), next_round,
+                                                  updates=llm_decision.get('plan_updates', []))
                 except SpiritScoutError as exc:
                     # 复盘建议不可落图（未知依赖/成环）：留痕后不入图，
                     # 本轮收敛判定按「模型继续但无新节点」走下方回元规划
@@ -364,6 +396,8 @@ class MasterPlanning:
             "deferred_replan": deferred_replan,
             "auto_continue": auto_continue,
             "llm_reason": str((llm_decision or {}).get("reason", ""))[:400],
+            **({'stop_review': llm_decision['_coverage_review']}
+               if isinstance(llm_decision, dict) and '_coverage_review' in llm_decision else {}),
             "view": view, "verdicts": verdicts})
         return {"dag": dag.to_dict(), "round_no": next_round,
                 "continue_iteration": continue_iteration, "stop_reason": stop_reason,
@@ -404,6 +438,9 @@ class MasterPlanning:
         extra = self.ctx.extra
         if extra.get("followup_goal"):
             return []
+        self._refresh_competition_catalog()
+        completed = {str(row['id']) for row in (extra.get('competition_context') or {}).get('challenges', [])
+                     if row.get('is_completed') is True}
         manager = extra.get("flag_manager")
         if getattr(manager, "local_only", False):
             return sorted(manager.completed_ids())
@@ -414,7 +451,7 @@ class MasterPlanning:
             challenges = ((extra.get("competition_context") or {}).get("challenges") or [])
             solved = {cid for cid in (str(ch.get("id") or "") for ch in challenges)
                       if cid and platform.is_completed(cid)}
-        return sorted(solved)
+        return sorted(solved | completed)
 
     @staticmethod
     def _needs_replan(dag: TaskDAG, state: MasterState) -> bool:
@@ -518,7 +555,7 @@ class MasterPlanning:
                         "target": state["target"], "round": state["round_no"],
                         "mission": self._mission()[:2000],
                         "asset_strategy": self._asset_strategy(),
-                        "competition_context": self.ctx.extra.get("competition_context", {}),
+                        "competition_context": self._competition_context(),
                         "competition_status": self._competition_status(dag),
                         "queue_refill": bool(state.get("queue_refill")),
                         "planned_challenge_ids": list(self._challenge_states(dag)),
@@ -535,13 +572,17 @@ class MasterPlanning:
                             for t, (a, tt) in tactic_map.items()},
                         "situation": self._situation_digest(),
                         "existing_nodes": [
-                            {"tactic": n.tactic, "title": n.title,
+                            {"node_id": n.node_id, "tactic": n.tactic, "title": n.title,
                              "status": n.status.value,
+                             'plan_revision': n.meta.get('plan_revision', 0),
+                             **({'plan_priority': n.meta['plan_priority']} if 'plan_priority' in n.meta else {}),
+                             **{key: n.meta[key] for key in ('investigation_contract', 'evidence_review', 'evidence_ack') if key in n.meta},
                              "target": str((n.meta or {}).get("target") or "")}
                             for n in self._decision_nodes(dag)],
                         "last_plan_result": self.ctx.extra.get("last_plan_result") or {},
                         "views": state["round_views"][-3:],
                         "constraints": SRC_PLAN_CONTRACT if getattr(getattr(self.ctx, "policy", None), "mode", None) == RunMode.SRC else (
+                            RESEARCH_PLAN_CONTRACT +
                             "返回 JSON：{\"analysis\": str, \"dag_nodes\": [{\"tactic\": "
                             "仅可用战术之一, \"title\": str, \"technique\": str, "
                             "\"target\": str（可选）, \"depends_on\": [依赖战术名，可空；"
@@ -660,6 +701,7 @@ class MasterPlanning:
         只做引用解析，不选择题目或改派战术；兼容原有 meta.challenge 计划。
         未知引用回传规划错误，不猜题、不把残缺引用派给执行者。
         """
+        self._refresh_competition_catalog()
         source = (self.ctx.extra.get("competition_context") or {}).get("challenges") or []
         by_id = {str(ch.get("id")): ch for ch in source
                  if isinstance(ch, dict) and ch.get("id") is not None}
@@ -888,6 +930,9 @@ class MasterPlanning:
         而实际已跑一小时，根因就是这个通道全无态势可看）。
         """
         status: dict[str, Any] = {}
+        continuous = self.ctx.extra.get('execution_style') == 'continuous'
+        if continuous:
+            status['execution_style'] = 'continuous'
         bb = self.ctx.blackboard
         if bb is None:
             return status
@@ -903,7 +948,8 @@ class MasterPlanning:
                 for tid in n.get("task_ids", [])])
             status["active_tasks"] = [{k: t.get(k) for k in ("task_id", "agent", "challenge")}
                                       for t in digest["tasks"]]
-            status["round"] = snapshot.get("round")
+            if not continuous:
+                status["round"] = snapshot.get("round")
             status["nodes"] = [
                 {"tactic": n.get("tactic"),
                  "title": str(n.get("title", ""))[:80],
@@ -964,6 +1010,15 @@ class MasterPlanning:
                 raise ValueError("复盘缺少有效继续决策")
             if "dag_nodes" in data and not isinstance(final.get("dag_nodes"), list):
                 raise ValueError("规划缺少有效任务节点")
+            if 'action' in data and data['action'] in {'continue', 'wait', 'finish'}:
+                if (final.get('action') not in {'continue', 'wait', 'finish'}
+                        or not isinstance(final.get('reason'), str) or not final['reason'].strip()
+                        or not isinstance(final.get('steering', []), list)
+                        or not isinstance(final.get('handoff_tasks', []), list)
+                        or not isinstance(final.get('guidance_answers', []), list)
+                        or not isinstance(final.get('hints', []), list)
+                        or (data.get('reply') and not str(final.get('reply') or '').strip())):
+                    raise ValueError('持续调查缺少有效的最终决策')
             record = {"kind": "secretary", **advice, "decisions": decisions}
             self.ctx.blackboard.write(BlackboardLayer.TOPOLOGY, f"secretary-{advice['revision']}",
                                       record, updated_by=self.agent_id)
@@ -981,7 +1036,7 @@ class MasterPlanning:
                 "action": "review", "view": view,
                 "scanner": self._scanner_context(),
                 "mission": self._mission()[:2000],
-                "competition_context": self.ctx.extra.get("competition_context", {}),
+                "competition_context": self._competition_context(),
                 "competition_status": self._competition_status(dag_now),
                 "world_state": self._world_state(),
                 "project_rules": self._project_rules(),
@@ -992,8 +1047,11 @@ class MasterPlanning:
                     for t, (a, tt) in tactic_map.items()},
                 "situation": self._situation_digest(),
                 "existing_nodes": [
-                    {"tactic": n.tactic, "title": n.title,
+                    {"node_id": n.node_id, "tactic": n.tactic, "title": n.title,
                      "status": n.status.value,
+                     'plan_revision': n.meta.get('plan_revision', 0),
+                     **({'plan_priority': n.meta['plan_priority']} if 'plan_priority' in n.meta else {}),
+                     **{key: n.meta[key] for key in ('investigation_contract', 'evidence_review', 'evidence_ack') if key in n.meta},
                      "target": str((n.meta or {}).get("target") or "")}
                     for n in self._decision_nodes(dag_now)],
                 "last_plan_result": self.ctx.extra.get("last_plan_result") or {},
@@ -1004,6 +1062,7 @@ class MasterPlanning:
                     for cid, item in self._challenge_states(dag_now).items()
                     if item.get("deferred")},
                 "constraints": SRC_PLAN_CONTRACT if getattr(getattr(self.ctx, "policy", None), "mode", None) == RunMode.SRC else (
+                            RESEARCH_PLAN_CONTRACT +
                             "返回 JSON：{\"continue_iteration\": bool, \"reason\": str, "
                             "\"dag_nodes\": [{\"tactic\": 仅可用战术之一, \"title\": str, "
                             "\"target\": str（可选）, \"depends_on\": [依赖战术名，可空；"
@@ -1105,6 +1164,15 @@ class MasterPlanning:
             data = extract_json(resp.content)
             if isinstance(data, dict):
                 data = await self._consult_secretary(data, payload)
+                data.pop('_coverage_review', None)
+                coverage = payload['world_state'].get('api_coverage')
+                if coverage:
+                    # 复用本次模型复盘，不另起一轮评审；审计绑定模型实际看到的覆盖版本。
+                    data['_coverage_review'] = {
+                        'revision': coverage['revision'], 'counts': coverage['counts'],
+                        'gaps_total': coverage['gaps_total'], 'truncated': coverage['truncated'],
+                        'continue_iteration': data.get('continue_iteration'),
+                    }
             return data
         except Exception as exc:  # noqa: BLE001
             # 复盘失败必须留痕：静默回退会让「规则收敛」冒充模型决策，
@@ -1267,13 +1335,8 @@ class MasterPlanning:
         return ordered
 
     def _recent_experience(self) -> str:
-        """全局经验库的近期洞察（跨会话自我进化）。"""
-        if getattr(getattr(self.ctx, "policy", None), "mode", None) == RunMode.SRC:
-            return ""
-        exps = self.ctx.extra.get("recent_experience") or []
-        if not exps:
-            return ""
-        return "\n".join(f"- {e}" for e in exps[-5:])
+        """兼容旧快照；历史经验不得自动进入新的模型请求。"""
+        return ""
 
     def _rules(self) -> str:
         """用户既定执行规则（随任务持久化，全程遵守）。"""
@@ -1328,8 +1391,11 @@ class MasterPlanning:
                 "你负责判断值得探索的问题、分工、优先级与收敛时机。"
                 "资产全量收集在专用资产收集页完成，本会话不重新做企业/子域枚举或资产情报搜索。"
                 "先依据已带入资产的存活证据、业务价值、防护与验证成本自主排序，再派工测试；"
-                "权重由你结合用户策略和现场判断，不套固定分数。已有标题与存活信息是历史观察，"
-                "不能替代当前验证或视为漏洞证据；缺少清单时请用户先收集或提供具体测试目标。"
+                "权重由你结合用户策略和现场判断，不套固定分数。收集批次带入的资产直接进入测试，"
+                "不再单独派发 DNS、端口、TLS、存活或基础指纹核验，也不将它们设为测试前置。"
+                "已有标题与存活信息保留原始状态和出处，未知或失败不补成存活，也不据此宣称漏洞成立。"
+                "具体业务、接口、JS 或漏洞假设所需的请求仍可执行；真实连接问题阻塞实验时再定向诊断。"
+                "缺少清单时请用户先收集或提供具体测试目标。"
                 "测试中的新接口、脚本、服务与关联线索仍可按授权验证，不另起全量收集流程。"
                 "按需要派业务、脚本、Web 或服务角色，"
                 "不以业务完整度或预先证明入口存在作为统一门槛。"
@@ -1337,6 +1403,16 @@ class MasterPlanning:
                 "候选交鉴真独立复核，未经复核不得宣称确认。按当前调用契约输出 JSON。"
                 + (SECRETARY_NOTE if self.ctx.extra.get('secretary_enabled', False) else "")
             )
+        if self.ctx.extra.get('execution_style') == 'continuous':
+            return (agent_system_prompt(AgentType.MASTER, allow_search=search_allowed(self.ctx))
+                    + f'\n{mission_block}{rules_block}{exp_block}{mode_block}'
+                    + f'实际可用执行角色：{roster or "无"}。'
+                    '围绕最终目标持续维护事实、不同假设、剩余未知及最有价值的验证。'
+                    '在途工作不会因主控调整而收尾；根据新线索、可验证的新解释或阻塞动态分支和接力。'
+                    '允许发散，但不为重新派单而重复已完成的取证。保留既有对话与实验状态，'
+                    '结束分支不等于完成整题。用户原话与最新授权优先，不把工具可达当授权。'
+                    '区分观察、推测、验证与未知；任务分工和结束均依据实际目标，不讲解题轮次。'
+                    '只输出当前调用要求的 JSON。')
         if (self.ctx.extra.get("lightweight_local")
                 and getattr(self.ctx.policy, "mode", None) in (RunMode.CTF, RunMode.AWDP)):
             # Ollama 小模型 × CTF 模式：压缩主 Agent 提示（16K ctx 预算紧）；
@@ -1394,4 +1470,13 @@ class MasterPlanning:
         from spiritscout.gateway.world_state import snapshot
 
         guard = getattr(getattr(self.ctx, "policy", None), "guard", None)
-        return snapshot(guard=guard, blackboard=getattr(self.ctx, "blackboard", None), references=True)
+        bb = getattr(self.ctx, 'blackboard', None)
+        world = snapshot(guard=guard, blackboard=bb, references=True)
+        if (getattr(getattr(self.ctx, 'policy', None), 'mode', None) == RunMode.SRC
+                and callable(getattr(bb, 'transaction', None))):
+            from spiritscout.blackboard.coverage import snapshot as api_coverage
+
+            coverage = api_coverage(bb)
+            if coverage:
+                world['api_coverage'] = coverage
+        return world

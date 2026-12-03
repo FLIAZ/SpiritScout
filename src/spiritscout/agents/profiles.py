@@ -19,6 +19,7 @@ COMMON_SRC_TOOLS = frozenset({
     "asset_memory_lookup", "history_lookup", "web_search", "cve_lookup",
     "http_response_read", "traffic_search", "traffic_get", "traffic_body_read",
     "js_source_read", "cyberchef_operations", "cyberchef_bake", "view_image",
+    "reference_proxy_probe", "reference_proxy_exec",
 })
 
 
@@ -26,8 +27,8 @@ def common_src_tool(name: str) -> bool:
     return name in COMMON_SRC_TOOLS
 
 SRC_GUIDANCE = (
-    "围绕已带入资产与用户目标自主提出假设、选择实验并根据结果调整方向；不重复专用页面的全量资产收集。"
-    "可依据技术常识和不完整线索探索，但区分观察、假设与未知，不把猜想写成事实。"
+    "围绕用户目标追踪可控输入、处理链、状态和信任边界，自主验证假设；不重复全量资产收集。"
+    "技术栈、漏洞名和示例不决定分析路径；区分事实、假设与未知，反证限于实测条件。"
     "优先复用情报摘要、黑板和已保存原文；需要时按引用读取，避免重复下载和同质实验。"
     "项目说明中的明确约定应遵守，背景不作现场事实；跨会话资产、发现和经验仅在需要时用 history_lookup 查询。"
     "使用真实请求及身份上下文，按问题选择 HTTP、浏览器或其他已提供工具；"
@@ -39,15 +40,14 @@ SRC_GUIDANCE = (
     "交付文件保存到 world_state.environment.artifacts，临时文件留在工作目录。"
 )
 
-# 现场证据硬规则：先补齐原始 HTTP 观测，再决定是否枚举或转向；扫描只服务已有假设。
+# 保留实验条件与观察来源，不以漏洞名称或资料中的示例预先决定研究路径。
 EVIDENCE_FIRST_GUIDANCE = (
-    "现场证据硬规则：登录、POST、302/重定向、Set-Cookie 这类行为，先取原始请求与响应头"
-    "（状态码、Location、Set-Cookie）；http_request 的每个响应目录同时保存 request.http、"
-    "metadata.json、body.txt，工具会保留会话 Cookie，后续请求的 request.http 就显示目标实际"
-    "下发的 Cookie——先 cat 这些原始文件再判断，必要时用 curl -sS -i 重放；"
-    "首次观测不完整时先补齐证据，不用弱口令、注入、目录/参数扫描或公开题解检索来补偿。"
-    "扫描只用于验证已有假设：弱口令、注入、路径/文件名探测、类名与字段猜测都必须绑定现场证据，"
-    "开局或没有证据时不做通用批量枚举，不用猜 Cookie 值或类名来代替原始请求。"
+    "围绕目标、可控输入、处理链、状态和信任边界分析；技术栈、题型及漏洞名只是线索，"
+    "不预设漏洞类别或照资料逐项试探。按当前未知选择有区分度的实验，再用证据修订解释。"
+    "响应目录中的 request.http、metadata.json、body.txt 保留原始请求、状态码、重定向、"
+    "Cookie 与正文；已有完整观察直接复用，需要时按引用补读。"
+    "区分实现失败、测量未定和有效反证；结论只覆盖实际条件，单个载荷失败不排除整类机制。"
+    "专项知识按已发现的机制和缺口选用，猜测不能替代证据，扫描不能替代判断。"
 )
 
 
@@ -65,6 +65,8 @@ class AgentProfile:
     runtime_tools: tuple[str, ...] = ()
 
     def allows_tool(self, name: str) -> bool:
+        if name in {"reference_proxy_probe", "reference_proxy_exec"}:
+            return self.allows_tool("sandbox_exec")
         if name in {"shell_start", "shell_status", "shell_wait", "shell_watch", "shell_events", "shell_stop", "task_wait"}:
             return self.allows_tool("sandbox_exec")
         if name == "view_image":
@@ -154,17 +156,18 @@ PROFILES: tuple[AgentProfile, ...] = (
         ("http_probe", "mcp__yakit__*", "mcp__playwright__*"),
     ),
     AgentProfile(
-        AgentType.CTF_WEB, "蛛丝", "CTF Web：先完整使用题目网站，再从页面和流量证据推导解题路径",
+        AgentType.CTF_WEB, "蛛丝", "CTF Web：围绕目标、可控输入与权限边界建立机制模型并验证缺失能力",
         ("ctf", "competition"), "available", True,
-        "先理解题目应用怎么用，不从预设考点清单开始猜。",
-        ("体验正常功能", "记录请求/响应与状态", "根据异常提假设", "用最少步骤验证 Flag"),
+        "从现场追踪可控输入、处理链和特权主体的连接；必要的功能理解服务于当前未知，按证据修正竞争解释。",
+        ("理解目标相关机制", "定位能力与信任边界", "选择能区分解释的实验", "验证目标及适用条件"),
         ("HTTP 请求", "本地沙箱", "附件分析", "知识库", "Yakit MCP"),
         ("http_probe", "sandbox_exec", "file_analyze", "mcp__yakit__*"),
     ),
     AgentProfile(
         AgentType.CTF_PWN, "破壳", "CTF Pwn：二进制保护、攻击面和利用原语的证据驱动分析",
         ("ctf", "competition"), "available", True,
-        "先做文件识别、保护与危险函数审计，再按实际原语构建最小利用，不套通用 payload。",
+        "按实际证据分析二进制与利用原语；本地已打通时保留利用脚本、原语及适用条件，"
+        "远程取答案失败从首个差异处校准运行库、地址或交互等条件，不丢弃本地基线或套通用 payload。",
         ("识别架构与保护", "定位可控输入和崩溃证据", "构建最小 PoC", "稳定化并提取 Flag"),
         ("本地沙箱", "checksec", "危险函数", "IDA MCP", "pwntools"),
         ("http_probe", "sandbox_exec", "file_analyze", "mcp__ida__*"),
@@ -297,7 +300,7 @@ def agent_prompt_parts(agent: AgentType | str, *, allow_search: bool = True,
         "指定的目录，并在结论中注明文件名和依据；没有该字段时把结论写在"
         "正文，不要自行选择路径（沙箱里的相对路径不一定在允许写入的根内）。"
         "临时计算文件留在工作目录，事实应引用已有证据编号。"
-        "先理解正常业务流程、角色、资源对象和状态转换，再做安全分析；"
+        "按当前问题理解相关角色、资源对象和状态转换；"
         "覆盖不足时明确说明需要哪段流程或账号，不用猜测填空。"
         "连续无新信息就换假设或换证据，不把枚举当进展。\n"
         + EVIDENCE_FIRST_GUIDANCE + "\n"
@@ -307,6 +310,10 @@ def agent_prompt_parts(agent: AgentType | str, *, allow_search: bool = True,
         "SRC 危险动作逐次确认；CTF 与智能体模式工具操作已预授权并留痕。"
         "禁止破坏性操作，结论须可追溯到可复现证据。"
     )
+    if mode in (RunMode.CTF, RunMode.COMPETITION, RunMode.AWDP) or profile.key.value.startswith('ctf_'):
+        from spiritscout.blackboard.research import GUIDANCE as RESEARCH_GUIDANCE
+
+        common += RESEARCH_GUIDANCE
     from spiritscout.blackboard.exchange import GUIDANCE
 
     return common + "\n" + GUIDANCE, role

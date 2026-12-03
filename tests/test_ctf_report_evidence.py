@@ -61,7 +61,14 @@ class ReportEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body, text, '成品来自模型，不由后端拼接原始证据')
         messages = gateway.chat.await_args.args[0]
         self.assertIn('函数', messages[0]['content'])
-        self.assertEqual(json.loads(messages[1]['content'])['technical_evidence'], evidence)
+        public = json.loads(messages[1]['content'])['technical_evidence']
+        expected = {**evidence, 'executions': [
+            {**{key: value for key, value in row.items() if key not in {
+                'workdir', 'output_file', 'invocation_id', 'task_id', 'route_id'}}, 'source_ref': f'E{index}'}
+            for index, row in enumerate(evidence['executions'], 1)],
+            'source_files': [{**row, 'source_ref': f'S{index}'} for index, row in enumerate(evidence['source_files'], 1)]}
+        self.assertEqual(public, expected)
+        self.assertIn('workdir', evidence['executions'][0], '内部原始证据仍保留本机追溯信息')
         self.assertEqual(collect_evidence(journal, None, {'other-task'})['executions'], [])
 
     async def test_source_symlinks_do_not_read_external_files(self):

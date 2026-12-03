@@ -219,6 +219,11 @@ class ContractExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate.evidence[0]["execution_id"], "inv-original")
         agent.ctx.tools.call.assert_awaited_once_with(
             "mcp__playwright__browser_evaluate", {"function": "fixture"}, **agent.ctx.builtin_ctx)
+        prompt = agent.ctx.gateway.chat.await_args_list[0].args[0][0]['content']
+        self.assertNotIn('dns_resolve（', prompt)
+        self.assertNotIn('tcp_scan（', prompt)
+        self.assertIn('"local_tool":{"name":"工具名","arguments":{工具参数}}', prompt)
+        self.assertIn('顶层 progress', json.dumps(agent.ctx.gateway.chat.await_args_list[0].args[0], ensure_ascii=False))
         requests = [call.args[0] for call in agent.ctx.gateway.chat.await_args_list]
         self.assertEqual(requests[1][:len(requests[0])], requests[0])
         self.assertEqual(requests[2][:len(requests[1])], requests[1])
@@ -377,7 +382,32 @@ class ContractExecutionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ContractOutcomeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_src_findings_accept_different_response_shapes_but_reject_fabricated_quotes(self):
+    def test_web_routes_do_not_select_probe_from_hypothesis_label(self):
+        import tempfile
+        from pathlib import Path
+
+        from spiritscout.blackboard import Blackboard
+        from spiritscout.blackboard.hypotheses import upsert
+        from spiritscout.core.models import RunMode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bb = Blackboard(Path(tmp) / "bb.db")
+            self.addCleanup(bb.close)
+            agent = object.__new__(WebVulnAgent)
+            for mode in (RunMode.SRC, RunMode.COMPETITION):
+                agent.ctx = SimpleNamespace(blackboard=bb, policy=SimpleNamespace(mode=mode))
+                for test_type in (None, "sqli", "sql_injection", "xss", "ssrf", "authorization", "state_confusion"):
+                    with self.subTest(mode=mode, test_type=test_type):
+                        contract = {}
+                        if test_type:
+                            contract["hypothesis_ref"] = upsert(
+                                bb, claim=f"检查 {test_type} 对用户目标的影响", subject="https://a.test/entry",
+                                test_type=test_type, actor="master", agent_type=AgentType.MASTER)["hypothesis_ref"]
+                        routes = agent.route_templates(_task(investigation_contract=contract))
+                        self.assertEqual(len(routes), 1)
+                        self.assertEqual(routes[0].steps, [{"action": "hypothesis_investigate"}])
+
+    async def test_web_findings_accept_different_response_shapes_but_reject_fabricated_quotes(self):
         import tempfile
         from pathlib import Path
 
@@ -393,13 +423,16 @@ class ContractOutcomeTests(unittest.IsolatedAsyncioTestCase):
             agent.ctx = SimpleNamespace(blackboard=bb, convergence=ConvergenceEngine(bb),
                 policy=SimpleNamespace(mode=RunMode.SRC), builtin_ctx={"workspace_root": tmp})
             task = _task()
-            for vuln_type, status, part, quote, valid in [
+            for mode, vuln_type, status, part, quote, valid in [
+                (mode, *case) for mode in (RunMode.SRC, RunMode.COMPETITION) for case in [
                 ("sqli", 500, "body", "SQLSTATE: fixture", True),
                 ("open_redirect", 302, "headers", "https://destination.test", True),
                 ("business_logic", 200, "body", "state: changed", True),
+                ("state_confusion", 200, "body", "state: changed", True),
                 ("upload", 201, "body", "invented-content", False),
-            ]:
-                with self.subTest(vuln_type=vuln_type):
+            ]]:
+                with self.subTest(mode=mode, vuln_type=vuln_type):
+                    agent.ctx.policy.mode = mode
                     body = "SQLSTATE: fixture; state: changed"
                     saved = save_response(tmp, body.encode(), body, {
                         "status_code": status, "final_url": task.target, "download_complete": True,
@@ -411,10 +444,12 @@ class ContractOutcomeTests(unittest.IsolatedAsyncioTestCase):
                     plans = agent.route_templates(task)
                     result = await agent.execute_step(task, None, None, plans[0].steps[0])
                     self.assertEqual(bool(result.findings), valid)
+                    agent._llm_chat_json.assert_awaited_once()
                     if not valid:
                         self.assertEqual(decision["hypothesis_outcome"], "inconclusive")
             candidates = [row["data"] for row in bb.query(BlackboardLayer.VULN)]
-            self.assertEqual({item["vuln_type"] for item in candidates}, {"sqli", "open_redirect", "business_logic"})
+            self.assertEqual({item["vuln_type"] for item in candidates},
+                             {"sqli", "open_redirect", "business_logic", "state_confusion"})
             self.assertTrue(all(item["status"] == "candidate" and not item["poc_verified"] for item in candidates))
 
     async def test_src_exploration_can_publish_partial_hypothesis_without_an_extra_model_call(self):

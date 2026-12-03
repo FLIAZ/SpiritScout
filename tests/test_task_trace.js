@@ -128,6 +128,22 @@ explain("agent.delta",{task_id:"n",route_id:"r",turn:3,kind:"reset"});
 assert.equal(api.updatesOf(first).length,2,"重试的未完成进展被正确撤销");
 console.log("task commentary: persistent natural-language updates, structured progress, retries and honest final fallback passed");
 
+{
+const srcStore=api.create();let srcSeq=0;
+const srcEvent=(type,detail)=>api.reduce(srcStore,{actor:'web-vuln-src',type,seq:++srcSeq,
+  detail:{task_id:'src-task',route_id:'src-route',...detail}});
+srcEvent('model.started',{call_id:'src-call',response_format:'json'});
+srcEvent('agent.delta',{call_id:'src-call',kind:'text',text:'{"actions":["内部参数"]}'});
+let srcTask=srcEvent('agent.delta',{call_id:'src-call',kind:'text',public:true,text:'已定位接口，'});
+assert.deepEqual(Array.from(api.updatesOf(srcTask),row=>row.text),['已定位接口，']);
+srcEvent('agent.delta',{call_id:'src-call',kind:'text',public:true,text:'正在核对匿名访问。'});
+srcEvent('agent.progress',{call_id:'src-call',streamed:true,text:'已定位接口，正在核对匿名访问。'});
+assert.deepEqual(Array.from(api.updatesOf(srcTask),row=>row.text),['已定位接口，正在核对匿名访问。'],
+  'SRC 实时正文和持久事件合并为同一段，不展示内部 JSON');
+srcEvent('agent.delta',{call_id:'src-call',kind:'reset',public:true});
+assert.equal(api.updatesOf(srcTask).length,0,'重试撤销已公开的临时片段');
+}
+
 api.reset();
 const interleaved=api.create();let interleaveSeq=0;
 const weave=(type,detail)=>api.reduce(interleaved,{actor:"parallel-worker",type,detail,seq:++interleaveSeq,ts:String(interleaveSeq)});
@@ -298,3 +314,39 @@ assert.equal(api.narrativeOf(longTask,[...longTask.segments.values()][0]).notes.
 longTask=longFeed("agent.progress",{text:longText,streamed:true});
 assert.equal(api.narrativeOf(longTask,[...longTask.segments.values()][0]).notes.map(note=>note.text).join("\n"),longText.trim(),"长正文不能静默剪掉开头或重复显示");
 console.log("long public progress retained across live and legacy final events");
+
+const waits=api.create();let waitSeq=0;
+const waitingEvent=(type,detail,actor='shared-worker')=>api.reduce(waits,{type,detail,actor,seq:++waitSeq,
+  ts:`2026-11-23T05:00:${String(waitSeq).padStart(2,'0')}Z`});
+for(const id of ['a','b']) {
+  waitingEvent('task.start',{task_id:id,title:'并行等待 '+id});
+  waitingEvent('agent.turn',{task_id:id,route_id:id,turn:1});
+  waitingEvent('agent.tool_call',{task_id:id,route_id:id,turn:1,calls:[{id:'call-'+id,name:'task_wait',arguments:{seconds:25}}]});
+}
+assert.equal(waitingEvent('agent.waiting',{kind:'timer'},'runtime'),null,'旧日志无身份且并行等待有歧义，不猜测归属');
+for(const id of ['a','b']) waitingEvent('agent.waiting',
+  {task_id:id,route_id:id,turn:1,tool_call_id:'call-'+id,wait_id:'wait-'+id,kind:'timer'});
+waitingEvent('agent.wait_ready',{task_id:'b',route_id:'b',tool_call_id:'call-b',wait_id:'wait-b',kind:'timer'});
+const aWaitTask=waits.tasks.get(JSON.stringify(['shared-worker','a']));
+const bWaitTask=waits.tasks.get(JSON.stringify(['shared-worker','b']));
+assert.equal(aWaitTask.waits.get('wait-a').status,'waiting');
+assert.equal(bWaitTask.waits.get('wait-b').status,'ready');
+assert.equal([...aWaitTask.steps.values()][0].status,'waiting','另一任务的恢复不能改变本任务等待');
+waitingEvent('agent.wait_interrupted',{task_id:'a',route_id:'a',tool_call_id:'call-a',tool:'task_wait'});
+assert.equal(aWaitTask.waits.size,1,'中断按调用 ID 更新同一次等待');
+assert.equal(aWaitTask.waits.get('wait-a').status,'interrupted');
+
+const legacy=api.create();
+const legacyEvent=(type,detail,actor='legacy-worker')=>api.reduce(legacy,{type,detail,actor,seq:++waitSeq});
+legacyEvent('task.start',{task_id:'old',title:'历史任务'});
+legacyEvent('agent.tool_call',{task_id:'old',route_id:'r',calls:[{id:'old-wait',name:'shell_wait',arguments:{job_id:'job-old'}}]});
+const oldWait=legacyEvent('agent.waiting',{kind:'shell',job_id:'job-old',condition:'READY'},'runtime');
+legacyEvent('agent.wait_ready',{kind:'shell',job_id:'job-old',timed_out:true},'runtime');
+assert.equal(oldWait.waits.size,1,'历史 runtime 事件按唯一真实调用归并');
+assert.equal([...oldWait.waits.values()][0].status,'timeout');
+const partial=legacyEvent('agent.wait_ready',{task_id:'partial',route_id:'r2',wait_id:'past',kind:'timer'});
+assert.equal([...partial.waits.values()][0].started,undefined,'缺少等待开始时不编造时间或时长');
+console.log('wait provenance: parallel isolation, legacy binding, interruption and partial history passed');
+const mechanismProgress='归档处理链已明确。\n'+JSON.stringify({exploration:{intent:'确认转换规则',attempt:'读取中性样本',
+  mechanism:{objective:'还原归档结果',remaining_unknowns:['转换规则']}}});
+assert.equal(api.parsePublicProgress(mechanismProgress).text,'归档处理链已明确。','机制模型只作结构化元数据，不进入用户正文');

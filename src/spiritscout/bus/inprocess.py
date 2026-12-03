@@ -10,9 +10,18 @@ import asyncio
 import itertools
 import time
 import uuid
+from collections import OrderedDict
 
-from spiritscout.bus.base import EventBus, EventHandler, Subscription, remember_event
+from spiritscout.bus.base import (
+    SEEN_EVENT_WINDOW,
+    EventBus,
+    EventHandler,
+    Subscription,
+    remember_event,
+)
 from spiritscout.core.models import Event
+
+MAX_RETRY_PAYLOAD_BYTES = 8 * 1024 * 1024
 
 
 class InProcessBus(EventBus):
@@ -30,6 +39,11 @@ class InProcessBus(EventBus):
         self._delivered = 0
         self._dropped = 0
         self._handler_errors = 0
+        self._failed: OrderedDict[tuple[str, str], tuple[Event, str, int]] = OrderedDict()
+        self._retry_evicted = 0
+        self._failed_bytes = 0
+        self._last_failure: dict = {}
+        self._inflight: tuple[str, str] | None = None
         self._sequence = itertools.count()
 
     # ------------------------------------------------------------ 生命周期
@@ -80,9 +94,42 @@ class InProcessBus(EventBus):
             "delivered": self._delivered,
             "dropped": self._dropped,
             "handler_errors": self._handler_errors,
+            "failed_deliveries": [{"subscriber": sub_id, "event_id": identifier, "topic": event.topic,
+                                   "error_type": error} for (sub_id, identifier), (event, error, _) in self._failed.items()],
+            "retry_evicted": self._retry_evicted,
+            "retry_payload_bytes": self._failed_bytes,
+            "last_failure": self._last_failure,
+            "inflight": self._inflight,
             "queue_size": self._queue.qsize(),
             "subscriptions": len(self._subs),
         }
+
+    async def retry_failed(self) -> int:
+        """显式重送通知；不代表允许重放其触发的工具副作用。"""
+        events = {event.event_id: event for event, _, _ in self._failed.values()}
+        for event in events.values():
+            await self.publish(event)
+        return len(events)
+
+    def _remember_failure(self, sub: Subscription, event: Event, error_type: str) -> None:
+        encoded = event.model_dump_json()
+        size = len(encoded.encode())
+        key = (sub.sub_id, event.event_id)
+        previous = self._failed.pop(key, None)
+        if previous is not None:
+            self._failed_bytes -= previous[2]
+        self._last_failure = {'subscriber': sub.sub_id, 'event_id': event.event_id,
+                              'topic': event.topic, 'error_type': error_type}
+        # 故障缓冲不能被大工具输出撑爆；关键工作始终从持久化任务恢复。
+        if size > MAX_RETRY_PAYLOAD_BYTES:
+            self._retry_evicted += 1
+            return
+        self._failed[key] = (Event.model_validate_json(encoded), error_type, size)
+        self._failed_bytes += size
+        while len(self._failed) > SEEN_EVENT_WINDOW or self._failed_bytes > MAX_RETRY_PAYLOAD_BYTES:
+            _, (_, _, removed) = self._failed.popitem(last=False)
+            self._failed_bytes -= removed
+            self._retry_evicted += 1
 
     # ------------------------------------------------------------ 内部
 
@@ -108,15 +155,25 @@ class InProcessBus(EventBus):
                 continue
             except asyncio.CancelledError:
                 raise
-            for sub in list(self._subs.values()):
-                if not sub.matches(event.topic):
-                    continue
-                # 事件幂等：同一订阅者对重复 event_id 不重复执行
-                if not remember_event(sub, event.event_id):
-                    continue
-                try:
-                    await sub.handler(event)
-                    self._delivered += 1
-                except Exception:  # noqa: BLE001 —— 单订阅者故障不影响总线（容错鲁棒性 2.1-3）
-                    self._handler_errors += 1
-            self._queue.task_done()
+            try:
+                for sub in list(self._subs.values()):
+                    if not sub.matches(event.topic) or event.event_id in sub.seen_event_ids:
+                        continue
+                    try:
+                        self._inflight = (sub.sub_id, event.event_id)
+                        await sub.handler(event)
+                        remember_event(sub, event.event_id)
+                        prior = self._failed.pop((sub.sub_id, event.event_id), None)
+                        if prior is not None:
+                            self._failed_bytes -= prior[2]
+                        self._delivered += 1
+                    except asyncio.CancelledError:
+                        self._remember_failure(sub, event, 'CancelledError')
+                        raise
+                    except Exception as exc:  # noqa: BLE001 —— 失败不确认消费，也不自动重放副作用
+                        self._handler_errors += 1
+                        self._remember_failure(sub, event, type(exc).__name__)
+                    finally:
+                        self._inflight = None
+            finally:
+                self._queue.task_done()

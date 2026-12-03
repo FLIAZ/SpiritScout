@@ -75,7 +75,7 @@ def secretary_snapshot(blackboard: Any, situation: dict[str, Any]) -> dict[str, 
             if row["data"].get("kind") == "secretary":
                 continue
             data = row["data"]
-            if layer == BlackboardLayer.TOPOLOGY and history_policy.get("on_demand"):
+            if layer == BlackboardLayer.TOPOLOGY:
                 if row["record_id"] == "historical-assets":
                     continue
                 if row["record_id"] == "project-memory":

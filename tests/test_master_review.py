@@ -15,6 +15,59 @@ from spiritscout.policy.scope import ScopeGuard
 
 
 class MasterReviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_src_stop_review_uses_coverage_once_and_preserves_model_stop_decision(self):
+        master = object.__new__(MasterAgent)
+        master.agent_id = 'master-test'
+        master.ctx = SimpleNamespace(tactic_map=None, extra={}, gateway=Mock(), audit=Mock(),
+            policy=SimpleNamespace(mode=RunMode.SRC), agents={}, pause_gate=None, enable_llm_planning=True)
+        coverage = {'revision': 'coverage-v1', 'counts': {'without_attempts': 1},
+                    'gaps': [{'ref': 'asset:orders@1', 'kind': 'without_attempts'}],
+                    'gaps_total': 1, 'truncated': False}
+        master._mission = lambda: '核对订单接口'
+        master._world_state = lambda: {'api_coverage': coverage}
+        master._project_rules = lambda: ''
+        master._competition_status = lambda dag: {}
+        master._route_digest = lambda state: []
+        master._challenge_states = lambda dag: {}
+        master._system_prompt = lambda: 'system'
+        master._situation_digest = lambda: {}
+        master._final_verdicts = Mock(return_value=[])
+        state = {'round_no': 1, 'dag': TaskDAG().to_dict(), 'tasks_dispatched': [], 'round_views': [{}]}
+        decide = AsyncMock(return_value=SimpleNamespace(content=json.dumps({
+            'continue_iteration': False, 'reason': '当前缺少订单账号，接受该缺口并交接', 'dag_nodes': []})))
+        with patch('spiritscout.agents.master.planning.chat_decision', decide):
+            result = await master._review(state)
+        self.assertFalse(result['continue_iteration'])
+        self.assertEqual(decide.await_count, 1)
+        messages = json.dumps(decide.call_args.args[1], ensure_ascii=False)
+        self.assertIn('asset:orders@1', messages)
+        self.assertIn('结束前复核 api_coverage', messages)
+        event = master.ctx.audit.log.call_args.args[2]
+        self.assertEqual(event['stop_review']['revision'], 'coverage-v1')
+        self.assertEqual(event['stop_review']['gaps_total'], 1)
+        original = decision_event_fingerprint({'api_coverage': coverage})
+        self.assertNotEqual(original, decision_event_fingerprint({
+            'api_coverage': {**coverage, 'revision': 'coverage-v2'}}))
+
+    async def test_shared_planner_revises_failed_goal_in_place_instead_of_creating_another_stage(self):
+        dag = TaskDAG()
+        node = dag.add_node('TA0043', '核对样本')
+        node.task_ids = ['previous-task']
+        dag.mark(node.node_id, TaskStatus.FAILED)
+        master = object.__new__(MasterAgent)
+        master.agent_id = 'master'
+        master.ctx = SimpleNamespace(audit=Mock(), enable_llm_planning=True, extra={}, pause_gate=None,
+                                     policy=SimpleNamespace(mode=RunMode.SRC), tactic_map=None)
+        master._final_verdicts = Mock(return_value=[])
+        master._llm_review = AsyncMock(return_value={'continue_iteration': True, 'reason': '样本已补齐，接续原目标',
+            'plan_updates': [{'node_id': node.node_id, 'revision': 0, 'reason': '重新核对完整样本',
+                              'retry': True, 'success_criteria': '确定真实输入条件'}]})
+        result = await master._review({'round_no': 0, 'dag': dag.to_dict(), 'tasks_dispatched': [], 'round_views': [{}]})
+        revised = TaskDAG.from_dict(result['dag'])
+        self.assertEqual(len(revised.all_nodes()), 1)
+        self.assertEqual(revised.get(node.node_id).task_ids, ['previous-task'])
+        self.assertEqual(revised.ready_nodes()[0].meta['investigation_contract']['success_criteria'], '确定真实输入条件')
+
     async def test_review_unavailable_does_not_converge_or_discard_pending_work(self) -> None:
         for pending in (False, True):
             for decision in (None, {}, {"continue_iteration": "false"}):
@@ -178,7 +231,8 @@ class MasterReviewTests(unittest.IsolatedAsyncioTestCase):
             audit=Mock(), pause_gate=None, plan_override=None, enable_llm_planning=True,
             agents={AgentType.CTF_WEB: object()},
             tactic_map={"CTF-WEB": (AgentType.CTF_WEB, "ctf_solve")},
-            extra={"mode_prompt": "动态规划", "competition_context": {"challenges": [original]}})
+            extra={"recent_experience": ["best", "second", "third", "fourth", "fifth", "sixth"],
+                   "mode_prompt": "动态规划", "competition_context": {"challenges": [original]}})
         master._user_input_revision = Mock(return_value="unchanged")
         master._llm_plan = AsyncMock(return_value={"dag_nodes": [
             {"tactic": "CTF-WEB", "challenge_id": "e1-01", "title": "首批开工"}]})
@@ -188,6 +242,13 @@ class MasterReviewTests(unittest.IsolatedAsyncioTestCase):
             "target": "https://bench.test", "round_no": 0, "dag": TaskDAG().to_dict()})
         task = result["tasks_dispatched"][0]["task"]
         self.assertEqual(task["target"], original["url"])
+        self.assertNotIn("recent_experience", task["payload"])
+        scoped = Mock(return_value=['scoped-best', 'scoped-second', 'scoped-third', 'scoped-fourth'])
+        master.ctx.extra['experience_recall'] = scoped
+        scoped_result = await master._meta_plan({
+            'target': 'https://bench.test', 'round_no': 0, 'dag': TaskDAG().to_dict()})
+        self.assertNotIn('recent_experience', scoped_result['tasks_dispatched'][0]['task']['payload'])
+        scoped.assert_not_called()
         # 战术即方向：解析层给赛题副本补方向事实（与规则派单的 meta 口径一致）
         self.assertEqual(task["payload"]["challenge"], {**original, "direction": "web"})
         task["payload"]["challenge"]["attachments"][0]["path"] = "changed"

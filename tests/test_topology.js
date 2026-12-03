@@ -146,3 +146,16 @@ assert.ok(fileGraph.edges.some(e=>e.source==='__process_goal:report-dag' && e.ta
 assert.equal(fileGraph.nodes.find(n=>n.id==='report-node').report.path,'reports/tasks/report.md');
 assert.ok(layout.reasoningSummary(fileGraph).nodes.some(n=>n.id==='report-node'),'默认简图仍展示报告引用');
 console.log('task report graph: file references, distinct report type and exact DAG ownership passed');
+
+const spawnedGraph=layout.reasoning({session:{title:'独立分支'},topology:{dag_nodes:[
+  {node_id:'root-dag',title:'原任务',task_ids:['root'],status:'running',depends_on:[]}],tasks:[
+  {task_id:'root',parent_dag_node:'root-dag',title:'主研究',status:'running'},
+  {task_id:'child',parent_task_id:'root',title:'独立子问题',status:'done'},
+  {task_id:'grandchild',parent_task_id:'child',title:'子问题核对',status:'cancelled'}]}});
+for(const [parentId,childId] of [['root','child'],['child','grandchild']]) {
+  const parent=spawnedGraph.nodes.find(n=>n.task_id===parentId && n.view_kind==='intent');
+  const child=spawnedGraph.nodes.find(n=>n.task_id===childId && n.view_kind==='intent');
+  assert.ok(parent && child);
+  assert.ok(spawnedGraph.edges.some(e=>e.source===parent.id && e.target===child.id && e.kind==='spawns'));
+}
+console.log('spawn graph: explicit parent-child task ownership preserved');

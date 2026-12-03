@@ -144,8 +144,6 @@ def _load_sec_skills() -> list[dict[str, Any]]:
         except (OSError, ValueError):
             _SEC_SKILLS = []
     return _SEC_SKILLS
-# 沙箱输出回灌模型的上限（头尾保留；完整输出已落盘，不丢过程）
-_SAND_MODEL_CAP = 3600
 # 语义上无副作用的读取方法（其余方法须模型自报 action 行为类别才执行）
 _HTTP_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -161,7 +159,7 @@ class CTFBaseAgent(SubAgent):
         "blackboard_write", "asset_link", "note",
         "http_request", "http_response_read",
         "send_file", "spawn",
-        "mcp_search", "mcp_call", "asset_memory_lookup", "analyze_text",
+        "mcp_search", "mcp_call", "asset_memory_lookup", "history_lookup", "analyze_text",
     })
 
     direction = "misc"
@@ -256,6 +254,10 @@ class CTFBaseAgent(SubAgent):
         from spiritscout.tools.images import SCHEMA as IMAGE_SCHEMA
 
         self.tool_schemas = [*self.tool_schemas, copy.deepcopy(IMAGE_SCHEMA)]
+        if getattr(self.ctx, 'mode', None) in (RunMode.CTF, RunMode.COMPETITION):
+            from spiritscout.ctf.execution_plan import SCHEMA
+
+            self.tool_schemas.append(copy.deepcopy(SCHEMA))
         if not self._is_lightweight():
             from spiritscout.gateway.progress import DISCOVERY_SCHEMA
 
@@ -299,9 +301,10 @@ class CTFBaseAgent(SubAgent):
         ctx = getattr(self.ctx, "builtin_ctx", None) or {}
         import hashlib
 
-        environment = json.dumps(task.payload.get("platform_handoff") or self.challenge_of(task)
-                                 or {"target": task.target}, sort_keys=True, ensure_ascii=False, default=str)
-        return {**ctx, "workspace_scope": self.challenge_id(task),
+        environment = json.dumps({'target': task.target,
+            'instance': task.payload.get('platform_handoff') or self.challenge_of(task)},
+            sort_keys=True, ensure_ascii=False, default=str)
+        return {**ctx, "workspace_scope": task.payload.get("workspace_scope") or self.challenge_id(task),
                 "_environment_id": hashlib.sha256(environment.encode()).hexdigest()}
 
     def _task_execution_environment(self, task: Task) -> dict[str, str]:
@@ -433,6 +436,8 @@ class CTFBaseAgent(SubAgent):
             if isinstance(saved, dict) and _complete_tool_history(saved.get("messages")):
                 # 仅恢复同一任务、同一路线的原文，不接管其他任务或重放工具。
                 state = copy.deepcopy(saved)
+                state['adaptive_plan_loaded'] = False
+                state['plan_restore_boundary'] = True
                 self.cache.put(self.route_namespace, key, state)
                 self.ctx.audit.log("context.conversation_restored", self.agent_id, {
                     "task_id": task.task_id, "route_id": route.route_id,
@@ -462,7 +467,11 @@ class CTFBaseAgent(SubAgent):
                 and getattr(self.ctx, "mode", None) in (RunMode.CTF, RunMode.AWDP))
 
     def _model_tool_schemas(self) -> list[dict[str, Any]]:
-        """本回合发送的工具入口；执行校验仍使用完整工具目录。"""
+        """普通工具不携带计划绑定字段；平台目录按需追加。"""
+        if getattr(self.ctx, 'mode', None) == RunMode.COMPETITION:
+            from spiritscout.competition import catalog
+
+            return self.tool_schemas + catalog.schemas(getattr(self.ctx, 'blackboard', None))
         return self.tool_schemas
 
     def _recovery_tool_choice(self) -> str:
@@ -476,6 +485,23 @@ class CTFBaseAgent(SubAgent):
         from spiritscout.gateway.progress import ensure_exploration_progress
 
         ensure_exploration_progress(state)
+        if getattr(self.ctx, 'mode', None) in (RunMode.CTF, RunMode.COMPETITION):
+            from spiritscout.ctf.execution_plan import GUIDANCE
+
+            if not state.get('adaptive_plan_contract_v1'):
+                state.setdefault('messages', []).append({'role': 'user', '_context_contract': True, 'content': GUIDANCE})
+                state['executor_plan_required'] = False
+                state['rolling_plan_contract_v1'] = False
+                state['adaptive_plan_contract_v1'] = True
+                state['adaptive_plan_loaded'] = False
+        if not state.get('mentor_guidance_v1'):
+            state.setdefault('messages', []).append({'role': 'user', '_context_contract': True, 'content': (
+                '优先独立探索、自主提出并验证不同假设，不为普通步骤或进度汇报询问主控。'
+                '明确卡住、已有尝试不能区分关键假设或缺少跨方向知识时，用 ask_master 提出具体问题，'
+                '附已有理解、已试方法与结果及执行引用，索取一个有区分度的提示。'
+                '提示是参考，不是必须照抄的操作清单；取得提示后自主选择实验并验证，不重复询问同一问题。'
+                '执行有困难不表示题目无解；阶段交接也不表示整题完成。用户要求与最新授权优先。')})
+            state['mentor_guidance_v1'] = True
         if not self._is_lightweight():
             from spiritscout.gateway.context import ensure_execution_data_guidance
             from spiritscout.gateway.progress import ensure_discovery_reporting
@@ -492,9 +518,21 @@ class CTFBaseAgent(SubAgent):
 
     def _record_public_progress(self, task: Task, route, state: dict[str, Any], detail: dict[str, Any] | None) -> None:
         """普通与轻量执行者保存同一公开探索协议，不从自然语言推断。"""
+        ring = getattr(self.ctx, 'ring', None)
+        if detail and ring is not None:
+            ring.record_research_update(task.task_id, route.route_id, detail)
         if detail and detail.get('discovery_key') and not self._is_lightweight():
             state['discovery_reported_keys'] = list(dict.fromkeys([
                 *state.get('discovery_reported_keys', []), detail['discovery_key']]))
+        semantic = (detail or {}).get('exploration') or {}
+        intent = semantic.get('intent')
+        if state.get('plan_enabled') and isinstance(intent,str) and intent.strip():
+            intent=intent.strip()
+            old_intent=state.get('plan_research_intent')
+            state['plan_research_intent']=intent
+            if old_intent and old_intent != intent:
+                state['plan_pending_boundary']={'kind':'研究问题改变','scope':intent,
+                    'token':json.dumps(['direction',intent],ensure_ascii=False)}
         if not detail or not detail.get('exploration') or self.ctx.blackboard is None:
             return
         milestone = detail['exploration'].get('milestone')
@@ -601,6 +639,64 @@ class CTFBaseAgent(SubAgent):
             journal.checkpoint("ctf_conversation", f"{task.task_id}:{route.route_id}",
                                "turn_saved", state)
 
+    def _ensure_stage_contract(self, task: Task, state: dict[str, Any]) -> None:
+        contract = task.payload.get('investigation_contract')
+        if not isinstance(contract, dict) or not contract:
+            return
+        encoded = json.dumps(contract, ensure_ascii=False, sort_keys=True)
+        if state.get('stage_contract_v1') == encoded:
+            return
+        state['messages'].append({'role': 'user', '_context_contract': True, 'content': (
+            '当前阶段派工契约（本阶段交付与整题完成分别判断）：' + encoded
+            + '\n围绕预期信息、用途和剩余未知执行。阶段目标已经满足或受阻时可交接已有证据，'
+            '不必等整题答案；无工具的明确阶段结论可交回主控，说明实际事实、执行引用、已解决和剩余未知。'
+            '主控也可在工具边界要求保存现场交接。阶段交接不登记答案，不代表整题成功。')})
+        state['stage_contract_v1'] = encoded
+
+    def _finish_stage_handoff(self, task: Task, route, state: dict[str, Any]) -> StepResult | None:
+        ring = getattr(self.ctx, 'ring', None)
+        request = ring.stage_handoff_for(task.task_id) if ring is not None else None
+        if request is None:
+            return None
+        state['stage_handoff'] = request
+        state['concluded'] = True
+        state['conclusion_text'] = '阶段交接：' + request['reason']
+        self._save_inv_state(task, route, state)
+        self.ctx.audit.log('task.handoff_ready', self.agent_id, {
+            'task_id': task.task_id, 'route_id': route.route_id, **request})
+        return StepResult(ok=True, progress_delta=1.0 if request['status'] == 'completed' else 0.0,
+                          final_note=True, note=state['conclusion_text'])
+
+    def _summarize(self, task: Task, routes: list) -> dict[str, Any]:
+        summary = super()._summarize(task, routes)
+        from spiritscout.ctf.evidence_memory import snapshot
+
+        summary['handoff']['evidence_notes'] = [
+            {'route_id': route.route_id, **snapshot(self._inv_state(task, route),
+                memory_key='light_evidence_memory' if self._is_lightweight() else 'normal_evidence_memory')}
+            for route in routes]
+        handoffs = [self._inv_state(task, route).get('stage_handoff') for route in routes]
+        handoffs = [record for record in handoffs if isinstance(record, dict)]
+        if handoffs:
+            # 主控的阶段评估与执行者的安全交接回执分开保留；不触碰答案状态。
+            record = handoffs[-1]
+            summary['handoff'].update(stage_status=record['status'], assessment_source=record.get('assessment_source', 'master'),
+                assessment_reason=record['reason'], evidence_refs=record['evidence_refs'],
+                resolved_unknowns=record['resolved_unknowns'], remaining_unknowns=record['remaining_unknowns'])
+            summary['contract_satisfied'] = record['status'] == 'completed'
+        return summary
+
+    def _contract_incomplete_reason(self, task: Task, summary: dict[str, Any]) -> str:
+        handoff = summary.get('handoff') or {}
+        if handoff.get('stage_status') in {'partial', 'blocked'}:
+            return str(handoff.get('assessment_reason') or '阶段交接仍有未解决的条件')
+        return super()._contract_incomplete_reason(task, summary)
+
+    def _reflect(self, route, plan: RoutePlan) -> None:
+        # 调查收益由实际证据与阶段评估判断；零分不能据步数推断无解。
+        if route.consecutive_failures >= 2:
+            super()._reflect(route, plan)
+
     def _conversation_identity(self, task: Task) -> dict[str, Any]:
         """协议、题目与实例回执标识；换实例不能沿用旧现场当作当前事实。"""
         gateway = self.ctx.gateway
@@ -619,6 +715,12 @@ class CTFBaseAgent(SubAgent):
         journal = getattr(self.ctx, "journal", None)
         if not isinstance(ref, dict) or not ref.get("task_id") or not ref.get("route_id") or journal is None:
             return
+        source_session = ref.get('source_session_id')
+        current_session = Path(journal.workspace).name if getattr(journal, 'workspace', None) else ''
+        if source_session and source_session != current_session:
+            self.ctx.audit.log('context.conversation_handoff', self.agent_id, {
+                'task_id': task.task_id, 'source': ref, 'accepted': False, 'reason': '跨会话参考不能作为恢复检查点'})
+            return
         checkpoint = journal.latest_checkpoint("ctf_conversation", f"{ref['task_id']}:{ref['route_id']}")
         saved = checkpoint.get("state") if isinstance(checkpoint, dict) else None
         messages = saved.get("messages") if isinstance(saved, dict) else None
@@ -631,11 +733,41 @@ class CTFBaseAgent(SubAgent):
         self.ctx.audit.log("context.conversation_handoff", self.agent_id, {
             "task_id": task.task_id, "route_id": route.route_id,
             "source": ref, "accepted": accepted})
+        origin = saved.get('conversation_identity') if isinstance(saved, dict) else None
+        if (isinstance(origin, dict) and origin.get('challenge_id') == identity['challenge_id']
+                and saved.get('research_model_ref')):
+            # 换实例时不继承现场历史，但已有机制不能随历史拒收消失；仅作待复验参考。
+            state['research_model_ref'] = saved['research_model_ref']
+            state['research_model_origin'] = {
+                **copy.deepcopy(saved.get('research_model_origin') or {'target': origin.get('target')}),
+                'current_target': task.target, 'history_accepted': accepted}
         if accepted:
+            state['adaptive_plan_loaded']=False
+            state['plan_restore_boundary']=True
+            from spiritscout.ctf.execution_plan import key as execution_plan_key
+            from spiritscout.ctf.execution_plan import read as read_execution_plan
+
+            inherited_plan = read_execution_plan(self.ctx.blackboard, ref['task_id'], ref['route_id'])
+            if inherited_plan and not read_execution_plan(self.ctx.blackboard, task.task_id, route.route_id):
+                inherited_plan = {**copy.deepcopy(inherited_plan), 'task_id': task.task_id,
+                                  'route_id': route.route_id, 'revision': 1, 'origin': ref}
+                self.ctx.blackboard.write(BlackboardLayer.TASK_STATE,
+                    execution_plan_key(task.task_id, route.route_id), inherited_plan,
+                    updated_by=self.agent_id, expected_version=0)
+            # 消息编号保持原样；相应笔记和归档视图也要继承，避免接力遗忘排除条件、重建缓存。
+            for key in ('normal_evidence_memory', 'light_evidence_memory', 'normal_context_policy',
+                        'normal_context_archives', 'normal_world_archive_before', 'normal_reasoning_archives',
+                        'normal_memory_source_view', 'research_model_ref', 'light_exploration_refs',
+                        'light_active_attempt'):
+                if key in saved:
+                    state[key] = copy.deepcopy(saved[key])
             current = copy.deepcopy(state["messages"][1:])
             state["messages"] = copy.deepcopy(messages) + [{"role": "user", "content": (
                 "以下为新任务的当前现场与约定，优先于历史。旧结论、失败和工具结果属于历史证据，"
-                "不代表本任务已完成，也不自动复用旧授权；重新依据当前现场判断。")}] + current
+                "不代表本任务已完成，也不自动复用旧授权；重新依据当前现场判断。"
+                "已继承证据笔记，先检查事实、假设和排除项的来源、适用条件及未决问题。"
+                "历史总结属于执行者判断；工具失败、缺失对照或不可用通道造成的无信号不是已排除路径。"
+                "重复实验须说明修正了什么条件；仅换标题、域名或重读文件不能当作新结果。")}] + current
             state["system_initialized"] = True
 
     def _shared_conclusions(self, task: Task) -> list[str]:
@@ -921,17 +1053,43 @@ class CTFBaseAgent(SubAgent):
         broker = getattr(self.ctx, "questions", None)
         if broker is not None and call.get("name") != "ask_user":
             await broker.wait_for_task(task.task_id)
-        import hashlib
-
-        environment = json.dumps(task.payload.get("platform_handoff") or self.challenge_of(task)
-                                 or {"target": task.target}, sort_keys=True, ensure_ascii=False, default=str)
+        ring = getattr(self.ctx, 'ring', None)
+        if ring is not None and ring.stage_handoff_for(task.task_id) is not None:
+            return _ToolOutcome(ok=True, text='主控已要求阶段交接，本调用未执行；保存当前现场。',
+                                metadata={'not_executed': True})
         turn = int(state.get("turn") or 0)
         token = current_execution_scope.set(replace(current_execution_scope.get() or ExecutionScope(),
             task_id=task.task_id, route_id=route.route_id, agent_id=self.agent_id,
             step_id=f"{route.route_id}:{turn}", turn=turn, tool_call_id=str(call.get("id") or ""),
             tool_name=str(call.get("name") or ""),
-            environment_id=hashlib.sha256(environment.encode()).hexdigest()))
+            environment_id=self._tool_ctx(task)['_environment_id']))
+        ring = getattr(self.ctx, 'ring', None)
         try:
+            if call.get('name') in {'shell_wait', 'task_wait'} and ring is not None:
+                work = asyncio.create_task(self._run_tool_call_inner(task, route, state, call))
+                guidance = asyncio.create_task(ring.wait_for_steering(
+                    self.agent_type.value, task_id=task.task_id,
+                    seen_ids=set(state.get('instruction_state') or {}) | set(state.get('mentor_hints_seen') or [])))
+                try:
+                    done, _ = await asyncio.wait({work, guidance}, return_when=asyncio.FIRST_COMPLETED)
+                    if work in done:
+                        return work.result()
+                    work.cancel()
+                    await asyncio.gather(work, return_exceptions=True)
+                    self.ctx.audit.log('agent.wait_interrupted', self.agent_id, {
+                        'task_id': task.task_id, 'route_id': route.route_id,
+                        'tool_call_id': str(call.get('id') or ''), 'turn': turn,
+                        'tool': call['name'], 'reason': 'new_instruction'})
+                    return _ToolOutcome(ok=True, text=(
+                        '有本任务的新指导，已结束等待以便立即处理；本操作没有停止后台进程，'
+                        '本结果不表示条件命中或任务完成。先核对最新用户要求和指令，'
+                        '需要停止进程时调用 shell_stop，再决定继续等待或执行其他工作。'),
+                        metadata={'wait_interrupted': True})
+                finally:
+                    for pending in (work, guidance):
+                        if not pending.done():
+                            pending.cancel()
+                    await asyncio.gather(work, guidance, return_exceptions=True)
             return await self._run_tool_call_inner(task, route, state, call)
         finally:
             current_execution_scope.reset(token)
@@ -947,6 +1105,53 @@ class CTFBaseAgent(SubAgent):
                 "请重新调用并给出合法的 JSON 参数。"))
         if not name:
             return _ToolOutcome(ok=False, text="工具名缺失，请重新调用。")
+        if (getattr(self.ctx, 'mode', None) in (RunMode.CTF, RunMode.COMPETITION)
+                and (name == 'update_plan' or state.get('adaptive_plan_contract_v1') or state.get('executor_plan_required'))):
+            from spiritscout.ctf.execution_plan import (
+                acknowledge_boundary,
+                boundary,
+                gate,
+                read,
+            )
+            from spiritscout.ctf.execution_plan import execute as execute_plan
+
+            if name == 'update_plan':
+                result = execute_plan(self.ctx.blackboard, getattr(self.ctx, 'journal', None), args,
+                    task_id=task.task_id, route_id=route.route_id, actor=self.agent_id)
+                if result['ok'] and result.get('plan'):
+                    state['executor_plan_revision'] = result['plan']['revision']
+                    state['plan_enabled'] = result['plan'].get('enabled',True)
+                    acknowledge_boundary(state,args.get('action',''),result.get('changed',False),result['plan'])
+                    if result.get('changed') and args.get('action') in {'start','transition'}:
+                        state.pop('plan_research_intent',None)
+                        state['plan_boundary_reviews']={}
+                        if args['action']=='transition':
+                            state['plan_boundary_preapproved']=True
+                if result.get('changed'):
+                    self.ctx.audit.log('agent.plan_updated', self.agent_id, {
+                        'task_id': task.task_id, 'route_id': route.route_id,
+                        'revision': result['plan']['revision']})
+                return _ToolOutcome(ok=result['ok'], text=json.dumps(result, ensure_ascii=False))
+            active_plan = {}
+            pending = state.get('plan_pending_boundary')
+            if pending or name in {'shell_wait','task_wait','spawn','ask_master','record_answer','submit_flag','finish_challenge'}:
+                active_plan = read(self.ctx.blackboard,task.task_id,route.route_id)
+            problem = gate(active_plan,name,args)
+            if not problem and pending and name not in {'history_read','history_lookup','blackboard_read','graph_read','shell_stop','task_stop'}:
+                problem = boundary(active_plan,state,pending['kind'],pending.get('scope',''))
+            if not problem and name in {'shell_wait','task_wait','spawn','ask_master'}:
+                kind='等待' if name in {'shell_wait','task_wait'} else '交接/协调'
+                scope=str(args.get('job_id') or args.get('task_id') or args.get('agent') or name)
+                problem=boundary(active_plan,state,kind,scope)
+            if problem:
+                return _ToolOutcome(ok=False,text=problem,metadata={'not_executed':True})
+            args = {key: value for key, value in args.items() if key != '_plan_item'}
+        if getattr(self.ctx, 'mode', None) == RunMode.COMPETITION:
+            from spiritscout.competition import catalog
+
+            if name in catalog.NAMES:
+                result = catalog.execute(self.ctx.blackboard, args, actor=self.agent_id, agent_type=self.agent_type)
+                return _ToolOutcome(ok=result['ok'], text=json.dumps(result, ensure_ascii=False))
         allowed_tools = {
             str(schema.get("function", {}).get("name") or "")
             for schema in self.tool_schemas
@@ -957,6 +1162,20 @@ class CTFBaseAgent(SubAgent):
                 ok=False,
                 text=f"工具 {name} 不在 {self.agent_type.value} 的工具目录内。",
             )
+        if name == 'ask_master':
+            ring = getattr(self.ctx, 'ring', None)
+            question, tried, refs = args.get('question'), args.get('tried'), args.get('evidence_refs', [])
+            if (ring is None or not isinstance(question, str) or not question.strip() or len(question) > 800
+                    or not isinstance(tried, str) or not tried.strip() or len(tried) > 2000
+                    or not isinstance(refs, list) or len(refs) > 12
+                    or any(not isinstance(ref, str) or not ref.strip() or len(ref) > 200 for ref in refs)):
+                return _ToolOutcome(ok=False, text='求助需要具体问题、已尝试的方法与结果，以及执行引用列表。')
+            identifier = ring.request_guidance(task.task_id, route.route_id, question, tried, refs,
+                                               agent_key=self.agent_type.value)
+            reply = await ring.wait_guidance(identifier)
+            return _ToolOutcome(ok=reply['status'] == 'answered',
+                text=('灵枢的参考提示（先核对依据，再自主决定实验；用户要求优先）：\n' + reply['hint'])
+                if reply['status'] == 'answered' else reply['error'], metadata={'guidance_id': identifier})
         if name == "report_discovery" and not self._is_lightweight():
             from spiritscout.gateway.progress import publish_discovery
 
@@ -967,6 +1186,10 @@ class CTFBaseAgent(SubAgent):
                 return _ToolOutcome(ok=False, text=str(exc))
             state['discovery_reported_keys'] = list(dict.fromkeys([
                 *state.get('discovery_reported_keys', []), result['key']]))
+            ring = getattr(self.ctx, 'ring', None)
+            if ring is not None:
+                ring.record_discovery(task.task_id, {
+                    **args, 'route_id': route.route_id, 'source': 'agent_self_report'})
             return _ToolOutcome(ok=True, text=json.dumps(result, ensure_ascii=False, separators=(',', ':')))
         if name == "evidence_memory" and not self._is_lightweight():
             from spiritscout.ctf.evidence_memory import execute as memory_execute
@@ -1072,14 +1295,11 @@ class CTFBaseAgent(SubAgent):
                 out = await self._tool_analyze_text(task)
             elif name == "analyze_attachments":
                 out = await self._tool_analyze_attachments(task)
-            elif name == "asset_memory_lookup":
-                host = str(args.get("host", "")).strip().lower()
-                resources = getattr(self.ctx.knowledge, "resources", None)
-                if not host or resources is None:
-                    raise ValueError("需要主机名，且共享资产库必须已装配")
-                page = resources.assets(query=str(args.get("query", "")),host=host,offset=max(0,int(args.get("offset",0))),limit=20)
-                out = _ToolOutcome(ok=True, value=0, note="已读取历史资产，仍需按任务复核",
-                    text=json.dumps({**page,"notice":"历史参考，不代表本次已验证；旧授权和凭据不会复用"},ensure_ascii=False))
+            elif name in {"asset_memory_lookup", "history_lookup"}:
+                parameters = {**args, 'kind': 'assets'} if name == 'asset_memory_lookup' else args
+                res = await self.ctx.tools.call('history_lookup', parameters, **self._tool_ctx(task))
+                out = _ToolOutcome(ok=res.ok, text=res.stdout or res.failure_reason(),
+                                   note='历史参考，须按来源及当前请求复核', metadata=res.parsed)
             elif name in {"web_search", "cve_lookup"}:
                 res = await self.ctx.tools.call(name, args, **self._tool_ctx(task))
                 out = _ToolOutcome(ok=res.ok, text=res.stdout or res.failure_reason(),
@@ -1137,6 +1357,57 @@ class CTFBaseAgent(SubAgent):
         return getattr(getattr(self.ctx, 'tools', None), 'journal', None)
 
     # ------------------------------------------------------------ 知识库 / 路径探测 / MCP
+
+    async def _review_answer_completion(self, task: Task, route, value: str, review: dict,
+                                        evidence: dict) -> dict | None:
+        from spiritscout.ctf.answer_evidence import (
+            COMPLETION_GUIDANCE,
+            completion_material,
+        )
+
+        material = completion_material(self.ctx.blackboard, self._evidence_journal(), evidence['executions'])
+        ring = getattr(self.ctx, 'ring', None)
+        payload = {'mission': task.payload.get('mission', ''), 'challenge': self.challenge_of(task),
+                   'target': task.target, 'stage_contract': task.payload.get('investigation_contract', {}),
+                   'environment_id': self._tool_ctx(task)['_environment_id'],
+                   'user_context': self.ctx.blackboard.read(BlackboardLayer.TARGET_AUTH, 'user-context'),
+                   'candidate': value, 'review': review, 'evidence_refs': evidence['executions'],
+                   'evidence_preview': material,
+                   'evidence_partial': any(item['partial'] for item in material),
+                   'user_dialogue': (getattr(self.ctx, 'extra', None) or {}).get('dialogue_history', []),
+                   'steering': ring.steerings_for(self.agent_type.value, task_id=task.task_id) if ring else []}
+        def goal_basis():
+            return json.dumps([task.target, task.payload,
+                self.ctx.blackboard.read(BlackboardLayer.TARGET_AUTH, 'user-context'),
+                (getattr(self.ctx, 'extra', None) or {}).get('dialogue_history', []),
+                ring.steerings_for(self.agent_type.value, task_id=task.task_id) if ring else []],
+                sort_keys=True, ensure_ascii=False, default=str)
+
+        goal = goal_basis()
+        # 同一候选的确认重试复用核验；来源、环境、目标或用户要求变化后重新判断。
+        basis = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+        key = f'answer-review|{task.task_id}|{route.name}'
+        cached = self.cache.get(self.route_namespace, key)
+        if isinstance(cached, dict) and cached.get('basis') == basis:
+            return cached['assessment']
+        assessment = await self._llm_chat_json('task_completion', {
+            **payload, 'instruction': COMPLETION_GUIDANCE}, task=task, max_user_chars=16000, _allow_ask=False)
+        if goal != goal_basis():
+            return None
+        if (not isinstance(assessment, dict) or assessment.get('status') not in {'completed', 'partial', 'blocked'}
+                or assessment.get('scope') not in {'challenge', 'task'}
+                or not isinstance(assessment.get('reason'), str) or not assessment['reason'].strip()
+                or not isinstance(assessment.get('missing'), list)
+                or any(not isinstance(item, str) for item in assessment['missing'])
+                or not isinstance(assessment.get('resolved_unknowns', []), list)
+                or any(not isinstance(item, str) for item in assessment.get('resolved_unknowns', []))
+                or assessment.get('validation_scope') not in {'target', 'local', 'unknown', 'not_applicable'}):
+            return None
+        self.cache.put(self.route_namespace, key, {'basis': basis, 'assessment': assessment})
+        self.ctx.audit.log('solver.answer_review', self.agent_id, {
+            'task_id': task.task_id, 'evidence_refs': evidence['executions'], **assessment,
+            'platform_verified': False})
+        return assessment
 
     async def _tool_probe_paths(self, task: Task, route, state,
                                 args: dict[str, Any]) -> _ToolOutcome:
@@ -1288,6 +1559,27 @@ class CTFBaseAgent(SubAgent):
             if not evidence['ok']:
                 return _ToolOutcome(ok=False, text='答案尚未登记；证据缺口：' + json.dumps(evidence['issues'], ensure_ascii=False),
                                     metadata={'answer_evidence': evidence})
+            assessment = await self._review_answer_completion(task, route, value, review, evidence)
+            if assessment is None:
+                return _ToolOutcome(ok=False, text='完成核验未返回有效结论；答案尚未登记，保留已有证据继续核对。')
+            if (assessment['status'] != 'completed' or assessment['missing']
+                    or assessment['validation_scope'] == 'unknown'):
+                return _ToolOutcome(ok=False, text='答案尚未登记；目标尚有缺口：' + json.dumps(
+                    assessment, ensure_ascii=False), metadata={'completion_assessment': assessment})
+            evidence = check_evidence(blackboard, self._evidence_journal(), task, refs,
+                                      environment_id=(current_execution_scope.get() or ExecutionScope()).environment_id)
+            if not evidence['ok']:
+                return _ToolOutcome(ok=False, text='完成核验期间证据已变化，答案尚未登记：'
+                                    + json.dumps(evidence['issues'], ensure_ascii=False))
+            if assessment['scope'] == 'task':
+                state = self._inv_state(task, route)
+                state['stage_handoff'] = {'status': 'completed', 'assessment_source': 'completion_review',
+                    'reason': assessment['reason'], 'evidence_refs': refs,
+                    'resolved_unknowns': assessment.get('resolved_unknowns', []), 'remaining_unknowns': []}
+                text = '阶段交付已核验，整题答案尚未登记：' + assessment['reason']
+                return _ToolOutcome(ok=True, stop=True, final_text=text, text=text, note=text,
+                                    metadata={'completion_assessment': assessment})
+            review = {**review, 'completion_assessment': assessment}
             # 证据先落地；失败时不污染候选集合，避免之后 finish_challenge 绕过失败。
             published = publish_evidence()
             if not published.get("ok"):
@@ -1335,6 +1627,11 @@ class CTFBaseAgent(SubAgent):
                 if candidate.flag_id not in manager.answer_ids(self.challenge_id(task)):
                     continue
                 error = review_error(candidate.answer_review)
+                assessment = candidate.answer_review.get('completion_assessment') or {}
+                if (not isinstance(assessment, dict) or assessment.get('scope') != 'challenge'
+                        or assessment.get('status') != 'completed' or assessment.get('missing') != []
+                        or assessment.get('validation_scope') not in {'target', 'local', 'not_applicable'}):
+                    error = '历史候选缺少整题目标核验，请用 record_answer 复核；无需重做仍有效的实验。'
                 evidence = check_evidence(getattr(self.ctx, 'blackboard', None),
                     self._evidence_journal(), task, candidate.evidence_refs,
                     environment_id=(current_execution_scope.get() or ExecutionScope()).environment_id)
@@ -1430,12 +1727,24 @@ class CTFBaseAgent(SubAgent):
     def _finish_accepted(self, task: Task, route, state: dict[str, Any],
                          receipt: str) -> None:
         """平台确认通关后的统一收尾，不再向模型索取结论。"""
+        if (state.get('plan_enabled') or state.get('executor_plan_required')) and self.flag_manager is not None:
+            confirmed = (self.challenge_id(task) in self.flag_manager.completed_ids()
+                         if getattr(self.flag_manager, 'local_only', False) else any(
+                             flag.challenge_id == self.challenge_id(task) and self._submission_complete(task, flag.submit_response)
+                             for flag in self.flag_manager.accepted_flags()))
+            if confirmed:
+                from spiritscout.ctf.execution_plan import confirm_goal
+
+                confirm_goal(self.ctx.blackboard, task.task_id, route.route_id,
+                    receipt=receipt, actor=self.agent_id, challenge_id=self.challenge_id(task))
         state["conclusion_text"] = receipt[:600]
         state["concluded"] = True
         self._record_conclusion(task, route, state["conclusion_text"])
         self.ctx.audit.log("agent.conclude", self.agent_id, {
             "route": route.name, "challenge": self.challenge_id(task),
-            "turn": state.get("turn", 0), "kind": (("local_complete" if self.challenge_id(task) in self.flag_manager.completed_ids() else "local_incomplete") if getattr(self.flag_manager,"local_only",False) else "platform_accepted"),
+            "turn": state.get("turn", 0), "kind": ('stage_complete' if state.get('stage_handoff') else
+                (("local_complete" if self.challenge_id(task) in self.flag_manager.completed_ids() else "local_incomplete")
+                 if getattr(self.flag_manager,"local_only",False) else "platform_accepted")),
             "summary": state["conclusion_text"]})
         route.conclusion_published = True
         self._save_inv_state(task, route, state)
@@ -1514,35 +1823,112 @@ class CTFBaseAgent(SubAgent):
         expect = str(args.get("expect", "") or "").strip()
         seq = int(state.get("child_seq") or 0) + 1
         state["child_seq"] = seq
-        # 子路线也要有真实身份：_solve_turn 构造 ExecutionScope 与 journal
-        # checkpoint 都读 route.route_id——缺了它 spawn 100% 摔 AttributeError
-        child_route = SimpleNamespace(name=f"{route.name}·子{seq}",
-                                      route_id=new_id("route"))
-        child_plan = RoutePlan(name=f"spawn{seq}", strategy=brief[:200],
-                               steps=[{"action": "investigate"}])
-        child_state = self._inv_state(task, child_route)
-        child_state["depth"] = depth + 1
-        self.ctx.audit.log("agent.spawn", self.agent_id, {
-            "route": route.name, "challenge": self.challenge_id(task),
-            "child": child_route.name, "depth": depth + 1,
-            "brief": brief[:400], "expect": expect[:200]})
-        state["observations"].append(
-            {"action": f"spawn {child_route.name}",
-             "result": f"派生分支：{brief[:120]}"})
-        while not child_state.get("concluded") and not child_state.get("stall"):
-            await self._solve_turn(task, child_route, child_plan)
-        conclusion = str(child_state.get("conclusion_text")
-                         or child_state.get("stall")
-                         or "（分支未给出结论文本）")
-        flags = len(child_state.get("flags") or [])
-        self.ctx.audit.log("agent.spawn_done", self.agent_id, {
-            "route": route.name, "child": child_route.name,
-            "flags": flags, "conclusion": conclusion[:400]})
-        text = (f"分支「{brief[:120]}」已收尾，结论：\n{conclusion[:2400]}"
-                + (f"\n（该分支捕获 Flag {flags} 个）" if flags else ""))
-        return _ToolOutcome(ok=True, value=0.4 if flags else 0.2,
-                            note=f"分支 {child_route.name} 收尾 flag={flags}",
-                            text=text)
+        if type(args.get('wait', True)) is not bool:
+            return _ToolOutcome(ok=False, text='spawn.wait 必须为布尔值')
+        from spiritscout.agents.execution import TaskRuntime
+        from spiritscout.core.models import TaskStatus
+
+        runtimes = getattr(self, '_spawn_runtimes', None)
+        if runtimes is None:
+            runtimes = self._spawn_runtimes = {}
+        runtime = runtimes.setdefault(task.task_id, TaskRuntime(getattr(self.ctx, 'journal', None)))
+        child = task.model_copy(deep=True)
+        child.task_id = new_id('task')
+        child.status = TaskStatus.PENDING
+        child.parent_dag_node = None
+        child.payload.update(parent_task_id=task.task_id, node_title=brief, spawn_expect=expect,
+                             workspace_scope=child.task_id)
+        # 分支自主研究，但不能默默继承父任务的旧对话/阶段完成判据。
+        child.payload.pop('continue_from', None)
+        child.payload.pop('recent_experience', None)
+        child.payload.pop('investigation_contract', None)
+        child_route = SimpleNamespace(name=f"{route.name}·子{seq}", route_id=new_id('route'))
+        child_plan = RoutePlan(name=f'spawn{seq}', strategy=brief, steps=[{'action': 'investigate'}])
+        child_state = self._inv_state(child, child_route)
+        child_state['depth'] = depth + 1
+        bb = getattr(self.ctx, 'blackboard', None)
+
+        def persist():
+            if bb is not None:
+                bb.write(BlackboardLayer.TASK_STATE, child.task_id,
+                    {'task': child.model_dump(mode='json'), 'routes': [{
+                        'route_id': child_route.route_id, 'name': child_route.name,
+                        'status': child.status.value}], 'parent_task_id': task.task_id},
+                    agent_type=self.agent_type, updated_by=self.agent_id)
+
+        async def execute_child():
+            child.status = TaskStatus.RUNNING
+            persist()
+            try:
+                while not child_state.get('concluded') and not child_state.get('stall'):
+                    await self._solve_turn(child, child_route, child_plan)
+                child.status = TaskStatus.DONE if child_state.get('concluded') else TaskStatus.FAILED
+                summary = str(child_state.get('conclusion_text') or child_state.get('stall') or '')
+                child.result_summary = {'summary': summary, 'parent_task_id': task.task_id}
+                return _ToolOutcome(ok=True, text=f'分支 {child.task_id} 已收尾：\n{summary[:2400]}')
+            except asyncio.CancelledError:
+                child.status = TaskStatus.CANCELLED
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 分支错误有独立状态与错误回执
+                child.status = TaskStatus.FAILED
+                child.result_summary = {'error': f'{type(exc).__name__}: {str(exc)[:300]}'}
+                if args.get('wait', True):
+                    raise
+                return _ToolOutcome(ok=False, text=child.result_summary['error'])
+            finally:
+                from spiritscout.core.cleanup import finish_cleanup
+
+                async def finalize():
+                    try:
+                        try:
+                            await self._close_child_tasks(child)
+                        finally:
+                            jobs = getattr(getattr(self.ctx, 'tools', None), 'background_jobs', None)
+                            if jobs is not None:
+                                await jobs.cancel_scope(child.task_id)
+                    except Exception as exc:  # noqa: BLE001 —— 回收失败不能呈现为正常完成
+                        child.status = TaskStatus.FAILED
+                        child.result_summary = {**child.result_summary, 'cleanup_error': type(exc).__name__,
+                                                'resource_state': 'unknown'}
+                        raise
+                    finally:
+                        persist()
+                        summary = json.dumps(child.result_summary, ensure_ascii=False)
+                        self.ctx.audit.log('agent.spawn_done', self.agent_id, {
+                            'parent_task_id': task.task_id, 'child_task_id': child.task_id,
+                            'status': child.status.value, 'conclusion': summary[:400]})
+                        if bb is not None:
+                            from spiritscout.blackboard.collaboration import execute
+
+                            if bb.read(BlackboardLayer.TASK_STATE, task.task_id):
+                                execute(bb, 'team_message', {'task_id': task.task_id,
+                                    'text': f'分支 {child.task_id} 状态 {child.status.value}：{summary[:2400]}'},
+                                    actor=self.agent_id, agent_type=self.agent_type,
+                                    source={'task_id': child.task_id, 'route_id': child_route.route_id})
+
+                await finish_cleanup(finalize())
+
+        persist()
+        runtime.launch(child, execute_child)
+        self.ctx.audit.log('agent.spawn', self.agent_id, {
+            'parent_task_id': task.task_id, 'child_task_id': child.task_id,
+            'route': route.name, 'child': child_route.name, 'depth': depth + 1, 'brief': brief, 'expect': expect})
+        state['observations'].append({'action': f'spawn {child.task_id}', 'result': brief})
+        if args.get('wait', True):
+            try:
+                return await runtime.join(child.task_id)
+            except asyncio.CancelledError:
+                from spiritscout.core.cleanup import finish_cleanup
+
+                await finish_cleanup(runtime.cancel(child.task_id, '父分支取消等待'))
+                raise
+        return _ToolOutcome(ok=True, text=json.dumps({'child_task_id': child.task_id,
+            'parent_task_id': task.task_id, 'status': 'running'}, ensure_ascii=False))
+
+    async def _close_child_tasks(self, task: Task) -> None:
+        runtime = getattr(self, '_spawn_runtimes', {}).pop(task.task_id, None)
+        if runtime is not None:
+            await runtime.close()
 
     async def _tool_ask_user(self, task: Task, route, state: dict[str, Any],
                              args: dict[str, Any]) -> _ToolOutcome:
@@ -1714,8 +2100,9 @@ class CTFBaseAgent(SubAgent):
                             value=0.2 if res.ok else 0.0,
                             findings=[],
                             note=note[:120],
-                            text=f"执行记录 {res.invocation_id}\n" + (text[:_TOOL_RESULT_CAP] or "（无输出）"),
-                            metadata={"invocation_id": res.invocation_id})
+                            text=f"执行记录 {res.invocation_id}\n" + (text or "（无输出）"),
+                            metadata={**res.parsed, "invocation_id": res.invocation_id,
+                                      'source_invocation_id': res.source_invocation_id, 'reuse': res.reuse})
 
     def _resolve_http(self, task: Task, args: dict[str, Any]
                       ) -> tuple[str, dict[str, str] | None,
@@ -1935,9 +2322,9 @@ class CTFBaseAgent(SubAgent):
             if self._is_lightweight() and captures[0].get('contains_nul'):
                 lines.append("stdout 含 NUL，以下仅为前 128 字节十六进制预览，不能当作完整文本：\n" + captures[0].get('head_hex', ''))
             else:
-                lines.append("stdout:\n" + _head_tail(res.stdout, _SAND_MODEL_CAP))
+                lines.append("stdout:\n" + res.stdout)
         if res.stderr:
-            lines.append("stderr:\n" + _head_tail(res.stderr, 1200))
+            lines.append("stderr:\n" + res.stderr)
         if self._is_lightweight() and any(value.get('text_decode_lossy') for value in captures):
             lines.append("输出无法无损按 UTF-8 展示，替换字符不是原始字节；按来源编码或字节方式核对原始输出，不能手抄有损预览还原数据。")
         if out_file:
@@ -1983,7 +2370,6 @@ class CTFBaseAgent(SubAgent):
                 "preview": preview,
                 "stream_previews": streams,
                 "exit_code": rc, "partial": (pipeline_partial or res.timed_out
-                    or len(res.stdout) > _SAND_MODEL_CAP or len(res.stderr) > 1200
                     or any(not value.get('complete') or value.get('preview_truncated')
                            or value.get('text_decode_lossy') or value.get('contains_nul') for value in captures)),
                 "comparison_scope": "raw_streams" if raw_comparison else "display_preview"}
@@ -2215,7 +2601,9 @@ class CTFBaseAgent(SubAgent):
                     + ("用户已选多答案，全部取得后 finish_challenge。" if self.flag_manager.multiple_answers
                        else "用户已选单答案，取得有证据的一个答案即完成。")
                     + "完整题解在后台报告生成，不重复写进会话。")
-            return prompt
+            from spiritscout.blackboard.research import GUIDANCE as RESEARCH_GUIDANCE
+
+            return prompt + RESEARCH_GUIDANCE
         prompt = (
             agent_system_prompt(self.agent_type, allow_search=search_allowed(self.ctx))
             + "\n"
@@ -2333,16 +2721,16 @@ class CTFBaseAgent(SubAgent):
 
     _KB_HINT_EN: ClassVar[dict[str, str]] = {
         "取证": "forensics pcap packet capture", "隐写": "stego steganography",
-        "密码": "crypto cryptography rsa", "逆向": "reverse engineering elf binary",
-        "杂项": "misc forensics", "漏洞": "pwn exploit", "移动": "mobile apk",
+        "密码": "crypto cryptography", "逆向": "reverse engineering binary",
+        "杂项": "misc forensics", "漏洞": "security vulnerability analysis", "移动": "mobile apk",
         "文档隐写": "stego document steganography", "流量": "pcap network forensics",
         "内存": "memory dump volatility",
         # direction 字段取值（英文单词 → 展开为可命中的领域词）
-        "reverse": "reverse engineering binary elf crackme debugger",
-        "crypto": "crypto cryptography rsa aes xor key",
+        "reverse": "reverse engineering binary semantics",
+        "crypto": "crypto cryptography protocol randomness key",
         "misc": "misc forensics stego pcap archive",
-        "web": "web sqli xss injection",
-        "pwn": "pwn exploit binary rop heap"}
+        "web": "ctf-web web",
+        "pwn": "pwn binary memory control flow"}
 
     def _light_kb_prefetch(self, task: Task, ch: dict[str, Any]) -> str:
         """轻量 × CTF 开工知识注入。
@@ -2362,11 +2750,11 @@ class CTFBaseAgent(SubAgent):
         for a in ch.get("attachments", [])[:10]:
             name = Path(str(a)).name.lower()
             terms.extend(tok for tok in re.split(r"[^a-z0-9]+", name) if len(tok) >= 3)
-            fix_terms = ((".php", "web upload include code review fix patch"),
-                         (".rb", "ruby code review injection fix patch"),
+            fix_terms = ((".php", "php code review fix patch"),
+                         (".rb", "ruby code review fix patch"),
                          (".gemspec", "ruby code review"),
-                         (".java", "java code review deserialization fix"),
-                         (".jar", "java deserialization code review fix patch"),
+                         (".java", "java code review fix"),
+                         (".jar", "java code review fix patch"),
                          (".go", "go code review fix"))
             scan_terms = ((".pcap", "pcap packet capture"), (".pcapng", "pcap"),
                           (".png", "image stego"), (".jpg", "image stego"),
@@ -2378,7 +2766,7 @@ class CTFBaseAgent(SubAgent):
         if getattr(self.flag_manager, "fix_mode", False):
             # 修补模式兜底：附件是外层 zip，内层语言未知——通用 Web 修复
             # 词 + pwn 二进制词，direction 映射负责大类
-            terms.extend("upload deserialization injection validation fix patch".split())
+            terms.extend("code review validation fix patch".split())
             terms.extend("reverse patch diff pwn binary".split())
         title = str(ch.get("title") or "")
         terms.extend(tok for tok in re.split(r"[^A-Za-z0-9]+", title) if len(tok) >= 3)
@@ -2395,7 +2783,7 @@ class CTFBaseAgent(SubAgent):
                 # CTF 语境下 ctf-* 速查技能更贴题（含比赛向工具链指引）；
                 # 修补模式下 awdp-* 修法范式优先于攻击向速查
                 sid = str(sk.get("skill_id", ""))
-                if sid.startswith("awdp-"):
+                if getattr(self.flag_manager, "fix_mode", False) and sid.startswith("awdp-"):
                     score += 6
                 elif sid.startswith("ctf-"):
                     score += 2
@@ -2481,11 +2869,7 @@ class CTFBaseAgent(SubAgent):
         world_text = json.dumps(world, ensure_ascii=False)
         task_rules_part = ("## 用户既定规则（全队原始约定，含终止条件；结合当前派工与已完成回执分工执行）\n" + rules
                            if rules and json.dumps(rules, ensure_ascii=False)[1:-1] not in world_text else "")
-        exps = task.payload.get("recent_experience") or []
-        if exps:
-            parts.append("## 实战经验（同类场景的参考事实与信号，非步骤；"
-                         "采纳与否由现场证据判断）\n"
-                         + "\n".join(f"· {e}" for e in exps[-5:]))
+        experience_part = ""  # 旧任务载荷中的自动召回也不再进入模型上下文。
         angle = str(plan.strategy or "").strip()
         if angle:
             parts.append("## 本路线调查角度（与并行分支分工，不重复做功）\n"
@@ -2521,22 +2905,13 @@ class CTFBaseAgent(SubAgent):
                 "本题得分通过 submit_flag 交给已配置的提交链路；名额释放、容器关闭或重新"
                 "供给由主控协调。需要协调时以 note 或 steering_feedback 说明证据与阻塞，"
                 "不要绕过协调自行重复申请或关闭共享实例。")
-        history = self.ctx.blackboard.read(BlackboardLayer.TOPOLOGY, "historical-assets")
-        if history:
-            parts.append("## 同一资产的历史参考（本次未复核，不能沿用旧授权）\n" + json.dumps(history, ensure_ascii=False)[:8000])
-        # 项目说明由 world_state.project_rules 提供黑板引用，不重复注入正文；
-        # 历史记忆（资产/发现）仍放正文末尾，预算不够时先丢它。
+        # 用户维护的项目说明保留；旧快照的历史资产和发现不自动注入。
         project_memory = self.ctx.blackboard.read(
             BlackboardLayer.TOPOLOGY, "project-memory")
         project_rules = ""
         if project_memory:
             project_rules_text = str(project_memory.get("description") or "").strip()
             project_rules = json.dumps(project_rules_fn(self.ctx.blackboard, {"project_rules": project_rules_text}), ensure_ascii=False) if project_rules_text else ""
-            history_view = {key: value for key, value in project_memory.items()
-                            if key != "description"}
-            parts.append("## 所属项目的历史记忆（同项目跨会话参考，本次未复核，"
-                         "不构成授权范围）\n"
-                         + json.dumps(history_view, ensure_ascii=False)[:3000])
         rules_part = ""
         if project_rules and not world.get("project_rules"):
             rules_part = ("## 所属项目的测试规则（用户写在项目说明里，全程遵守；"
@@ -2544,7 +2919,7 @@ class CTFBaseAgent(SubAgent):
                           + project_rules)
         world_part = runtime_world
         body = "\n\n".join(parts)
-        fixed = len(world_part) + len(rules_part) + len(task_rules_part) + len(task_part) + 8
+        fixed = len(world_part) + len(rules_part) + len(task_rules_part) + len(task_part) + len(experience_part) + 8
         body_budget = max(4000, 24000 - fixed)
         config = getattr(getattr(self.ctx, "gateway", None), "config", None)
         shared_prefix = bool(getattr(config, "shared_ctf_prefix", False))
@@ -2571,15 +2946,16 @@ class CTFBaseAgent(SubAgent):
 
         state["messages"] = [
             {"role": "system", "content": self._solver_system_prompt(**prompt_options)},
-            {"role": "user", "content": "\n\n".join(
-                part for part in (body[:body_budget], world_part, task_rules_part, rules_part,
+            {"role": "user", "_experience_projection_v2": True, "content": "\n\n".join(
+                part for part in (body[:body_budget], experience_part, world_part, task_rules_part, rules_part,
                                   task_part, EXPLORATION_PROGRESS_GUIDANCE) if part)},
         ]
         if self._is_lightweight():
             state["messages"][1]["_light_base"] = "\n\n".join(
-                part for part in (body[:body_budget], task_rules_part, rules_part,
+                part for part in (body[:body_budget], experience_part, task_rules_part, rules_part,
                                   task_part, EXPLORATION_PROGRESS_GUIDANCE) if part)
         self._inherit_conversation(task, route, state)
+        self._ensure_stage_contract(task, state)
 
     @staticmethod
     def _compact_messages(messages: list[dict[str, Any]], *,

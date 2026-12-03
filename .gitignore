@@ -72,5 +72,11 @@ configs/models.yaml
 # 隔离打包环境
 .venv-build/
 
-# 前端开发依赖
+# 前端静态类型检查的开发依赖
 /node_modules/
+
+# 本地优化方案（待审批，不提交）
+/OPTIMIZATION_PLAN_2026-11-16.md
+
+# 本机实验、架构草稿与执行产物，不随原版分发
+/artifacts/

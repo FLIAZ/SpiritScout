@@ -171,7 +171,9 @@ class CompetitionSearchTests(unittest.IsolatedAsyncioTestCase):
                 infra = await _build_infra(cfg, [ModelEntry(model='local', provider='mock')], auth)
                 try:
                     self.assertIsNone(infra.builtin_ctx['_search'])
-                    self.assertFalse(infra.mcp_tools)
+                    self.assertEqual(set(infra.mcp_tools), {'reference_proxy_probe','reference_proxy_exec'})
+                    self.assertTrue(all(tool['server']=='builtin' for tool in infra.mcp_tools.values()))
+                    self.assertEqual(infra.mcp_clients, [])
                     connect.assert_not_called()
                     make_search.assert_not_called()
                 finally:

@@ -25,6 +25,37 @@ from spiritscout.gateway.context import decision_memory
 
 
 class MasterCoordination:
+    def _refresh_competition_catalog(self) -> dict[str, Any]:
+        from spiritscout.competition import catalog
+
+        bb = getattr(self.ctx, 'blackboard', None)
+        info = catalog.header(bb)
+        if info and info.get('version') != self.ctx.extra.get('catalog_version'):
+            rows = catalog.load(bb, info)
+            context = self.ctx.extra.setdefault('competition_context', {})
+            initial = self.ctx.extra.setdefault('initial_challenges', list(context.get('challenges') or []))
+            merged = {str(row['id']): row for row in initial}
+            merged.update({row['id']: row for row in rows})
+            context['challenges'] = list(merged.values())
+            context['platform_handoff'] = info.get('handoff', '')
+            self.ctx.extra['catalog_version'] = info['version']
+        return info
+
+    def _competition_context(self) -> dict[str, Any]:
+        """运行时题库完整留存；大题库只投影索引窗口，不重复灌入完整题面。"""
+        from spiritscout.competition import catalog
+
+        info = self._refresh_competition_catalog()
+        context = self.ctx.extra.get('competition_context', {})
+        if not info:
+            return context
+        rows = context.get('challenges') or []
+        remaining = [row for row in rows if row.get('is_completed') is not True]
+        return {**context, 'challenges': [{key: row[key] for key in ('id', 'title', 'direction') if key in row}
+                                        for row in remaining[:24]],
+                'catalog': {**catalog.overview(info), 'shown': min(24, len(remaining)),
+                            'read': 'competition_catalog(action=read,offset,limit) 或 ids 按需读取完整题面；未显示不代表未知题号'}}
+
     @staticmethod
     def _platform_handoff(platform: Any, challenge: dict[str, Any] | None) -> dict[str, Any]:
         """把主控已经完成的操作回执交给执行者，不要求其重跑全队流程。"""
@@ -240,17 +271,29 @@ class MasterCoordination:
     def _decision_nodes(self, dag: TaskDAG) -> list[Any]:
         """调度图保持完整，模型观察只合并同题同战术的已结束历史。"""
         platform = self.ctx.extra.get("platform")
-        if platform is None or not getattr(platform, "continuous", False):
+        if ((platform is None or not getattr(platform, "continuous", False))
+                and self.ctx.extra.get('execution_style') != 'continuous'):
             return dag.all_nodes()
+        from spiritscout.agents.master.research_plan import needs_review
+
         latest = {}
         active = []
         for node in dag.all_nodes():
             cid = str((node.meta.get("challenge") or {}).get("id") or "")
-            if not cid or node.status in {TaskStatus.PENDING, TaskStatus.DISPATCHED, TaskStatus.RUNNING}:
+            if (not cid or node.status in {TaskStatus.PENDING, TaskStatus.DISPATCHED, TaskStatus.RUNNING}
+                    or (node.status == TaskStatus.DONE and needs_review(node)
+                        and (node.meta.get('evidence_review') or {}).get('criteria'))):
                 active.append(node)
             else:
                 latest[(cid, node.tactic.split("@", 1)[0])] = node
-        return [*latest.values(), *active]
+        selected = {node.node_id for node in [*latest.values(), *active]}
+        stack = list(selected)
+        while stack:
+            for parent in dag.get(stack.pop()).depends_on:
+                if dag.get(parent) is not None and parent not in selected:
+                    selected.add(parent)
+                    stack.append(parent)
+        return [node for node in dag.all_nodes() if node.node_id in selected]
 
     def _competition_auto_continue(self, dag: TaskDAG) -> bool:
         """竞赛列表保留未完成题且有待发节点时，跳过“要不要继续”的复盘。"""
@@ -491,6 +534,8 @@ class MasterCoordination:
             "investigation_contract": dict(n.meta.get("investigation_contract") or {}),
             "cancel_reason": n.meta.get("cancel_reason", ""),
             "skip_reason": n.meta.get("skip_reason", ""),
+            **{key: n.meta[key] for key in ('plan_revision', 'plan_priority', 'plan_reason', 'evidence_review', 'evidence_ack',
+                                           'independent_verification') if key in n.meta},
         } for n in dag.all_nodes()]
 
     def _write_dag_snapshot(self, dag: TaskDAG, round_no: int | None = None) -> None:
@@ -503,14 +548,66 @@ class MasterCoordination:
         if self.ctx.blackboard is None:
             return
         data: dict[str, Any] = {"dag_snapshot": self._dag_snapshot(dag)}
-        if round_no is not None:
+        extra = getattr(self.ctx, 'extra', None) or {}
+        if extra.get('execution_style') == 'continuous':
+            data['execution_style'] = 'continuous'
+            data['investigation'] = dict(extra.get('investigation_state') or {})
+        if round_no is not None and extra.get('execution_style') != 'continuous':
             data["round"] = round_no
+        elif extra.get('execution_style') != 'continuous':
+            previous = self.ctx.blackboard.read(BlackboardLayer.TASK_STATE, 'dag-snapshot') or {}
+            if 'round' in previous:
+                data['round'] = previous['round']
         self.ctx.blackboard.write(
             BlackboardLayer.TASK_STATE, "dag-snapshot",
             data,
             agent_type=AgentType.MASTER, updated_by=self.agent_id,
             dedup_key="dag|snapshot",
         )
+
+    def _cancel_dispatched_task(self, task: Task) -> None:
+        self._close_dispatched_task(task, TaskStatus.CANCELLED)
+        self.ctx.audit.log('task.cancelled', self.agent_id, {'task_id': task.task_id})
+
+    def _close_dispatched_task(self, task: Task, status: TaskStatus) -> None:
+        """执行者异常退出时，同步任务和仍在运行的路线，保留已有终态回执。"""
+        task.status = status
+        bb = getattr(self.ctx, 'blackboard', None)
+        if bb is not None:
+            data = bb.read(BlackboardLayer.TASK_STATE, task.task_id)
+            if data is not None:
+                data['task'] = task.model_dump(mode='json')
+                for route in data.get('routes', []):
+                    if route.get('status') in {'pending', 'dispatched', 'running'}:
+                        route['status'] = status.value
+                bb.write(BlackboardLayer.TASK_STATE, task.task_id, data,
+                         agent_type=task.agent_type, updated_by=self.agent_id, dedup_key=f'task|{task.task_id}')
+
+    async def _execute_dispatched_task(self, spec: dict, task: Task) -> tuple[str, TaskStatus]:
+        from spiritscout.agents.execution import TaskRuntime
+
+        extra = getattr(self.ctx, 'extra', None)
+        if extra is None:
+            extra = self.ctx.extra = {}
+        runtime = extra.get('_task_runtime')
+        if runtime is None:
+            runtime = extra['_task_runtime'] = TaskRuntime(getattr(self.ctx, 'journal', None))
+
+        async def execute():
+            try:
+                await self.ctx.agents[task.agent_type].run(task)
+                if task.status not in {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.PRUNED}:
+                    self._close_dispatched_task(task, TaskStatus.FAILED)
+                return spec['node_id'], task.status
+            except asyncio.CancelledError:
+                self._cancel_dispatched_task(task)
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 子任务故障保留独立回执
+                self._close_dispatched_task(task, TaskStatus.FAILED)
+                self.ctx.audit.log('task.failed', self.agent_id, {'task_id': task.task_id, 'error': str(exc)[:300]})
+                return spec['node_id'], TaskStatus.FAILED
+
+        return await runtime.run(task, execute)
 
     # ------------------------------------------------------------ 节点：调度
 
@@ -528,33 +625,7 @@ class MasterCoordination:
         round_tasks = [Task.model_validate(s["task"]) for s in round_specs]
 
         async def _run_one(spec: dict[str, Any], task: Task) -> tuple[str, TaskStatus]:
-            agent = ctx.agents[task.agent_type]
-            try:
-                await agent.run(task)
-                status = task.status if task.status in {
-                    TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.PRUNED, TaskStatus.CANCELLED
-                } else TaskStatus.FAILED
-                return spec["node_id"], status
-            except asyncio.CancelledError:
-                task.status = TaskStatus.CANCELLED
-                bb = getattr(ctx, "blackboard", None)
-                if bb is not None:
-                    data = bb.read(BlackboardLayer.TASK_STATE, task.task_id)
-                    if data is not None:
-                        data["task"] = task.model_dump(mode="json")
-                        for route in data.get("routes", []):
-                            if route.get("status") in {"pending", "dispatched", "running"}:
-                                route["status"] = TaskStatus.CANCELLED.value
-                        bb.write(BlackboardLayer.TASK_STATE, task.task_id, data,
-                                 agent_type=task.agent_type, updated_by=self.agent_id,
-                                 dedup_key=f"task|{task.task_id}")
-                ctx.audit.log("task.cancelled", self.agent_id, {"task_id": task.task_id})
-                raise
-            except Exception as exc:  # noqa: BLE001 —— 单子 Agent 故障不影响全局（2.1-3）
-                assert ctx.audit is not None
-                ctx.audit.log("task.failed", self.agent_id,
-                              {"task_id": task.task_id, "error": str(exc)[:300]})
-                return spec["node_id"], TaskStatus.FAILED
+            return await self._execute_dispatched_task(spec, task)
 
         # 下发决策（复杂度/路线预算/思考强度）与子 Agent 执行并行：裁定本身
         # 是一次模型调用（重推理端点上可达十余秒），串行挡在开工路径上纯属
@@ -564,13 +635,13 @@ class MasterCoordination:
             assign_task = asyncio.create_task(self._assign_dispatch_plan(
                 list(zip(round_tasks, (s["node_id"] for s in round_specs)))))
 
-        # 普通 CTF 的在途路线由子 Agent 自主推进，完成后统一复盘。
-        # 用户主动指导仍走独立对话通道；其他模式保留实时全局督导。
+        # 普通 CTF 只在发现、阻塞和交接等关键事件督导，不为每次工具输出调用主控。
         watch = None
         watched_ids = [t.task_id for t in round_tasks]
         decisions: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        if (ctx.ring is not None and ctx.enable_llm_planning
-                and (getattr(ctx, "extra", None) or {}).get("run_mode") != "ctf"):
+        previous_live_dag = getattr(self, '_active_research_dag', None)
+        self._active_research_dag = dag
+        if ctx.ring is not None and ctx.enable_llm_planning:
             watch = asyncio.create_task(
                 self._steering_watch(watched_ids, decisions))
         try:
@@ -794,9 +865,43 @@ class MasterCoordination:
                     await asyncio.gather(completed, adjudicated, *pending, return_exceptions=True)
                 results = []
             else:
-                results = await asyncio.gather(
-                    *(_run_one(s, t) for s, t in zip(round_specs, round_tasks)))
+                running = {asyncio.create_task(_run_one(s, t)): (s, t)
+                           for s, t in zip(round_specs, round_tasks)}
+                results = []
+                try:
+                    while running:
+                        done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                        for job in done:
+                            spec, task = running.pop(job)
+                            node_id, status = job.result()
+                            dag.mark(node_id, status)
+                        manager = (getattr(ctx, 'extra', None) or {}).get('flag_manager')
+                        completed_ids = manager.completed_ids() if manager is not None and manager.local_only else set()
+                        for job, (spec, task) in list(running.items()):
+                            cid = str((task.payload.get('challenge') or {}).get('id') or '')
+                            if cid in completed_ids and not task.payload.get('followup_goal'):
+                                job.cancel()
+                                await asyncio.gather(job, return_exceptions=True)
+                                dag.mark(spec['node_id'], TaskStatus.CANCELLED)
+                                running.pop(job)
+                        self._write_dag_snapshot(dag, state['round_no'])
+                        if dag.ready_nodes():
+                            update = await self._meta_plan({**state, 'dag': dag.to_dict()},
+                                                           dispatch_only=True, live_dag=dag)
+                            for spec in update['tasks_dispatched']:
+                                task = Task.model_validate(spec['task'])
+                                refill_specs.append(spec)
+                                watched_ids.append(task.task_id)
+                                running[asyncio.create_task(_run_one(spec, task))] = (spec, task)
+                finally:
+                    for job in running:
+                        job.cancel()
+                    await asyncio.gather(*running, return_exceptions=True)
         finally:
+            if previous_live_dag is None:
+                del self._active_research_dag
+            else:
+                self._active_research_dag = previous_live_dag
             if watch is not None:
                 watch.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

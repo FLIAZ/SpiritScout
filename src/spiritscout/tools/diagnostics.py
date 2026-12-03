@@ -16,10 +16,10 @@ def clean_tool_text(text: str) -> str:
 
 def compact_mcp_text(tool: str, text: str, *, failed: bool,
                      output_dir: Path) -> tuple[str, dict[str, str]]:
-    """回灌紧凑结果；被省略的原文保存在会话目录，诊断不依赖模型再总结。"""
+    """保留完整工具正文；长返回另存原文，失败原因前置但不替代实际证据。"""
     text = clean_tool_text(text)
     diagnostic = browser_failure(tool, text) if failed else {}
-    # CTF 回灌窗为 6000 字符，预留证据路径及执行编号，避免二次裁剪丢掉原文入口。
+    # 此阈值只决定是否存盘，不裁掉最新证据；窗口压力由上下文投影统一处理。
     cap = 4000 if failed else 5000
     if len(text) <= cap:
         return text, diagnostic
@@ -28,9 +28,8 @@ def compact_mcp_text(tool: str, text: str, *, failed: bool,
     with path.open("w", encoding="utf-8") as handle:
         path.chmod(0o600)
         handle.write(text)
-    excerpt = (diagnostic["failure_summary"] if diagnostic else
-               text[:cap * 3 // 4] + "\n…[中段省略]…\n" + text[-cap // 4:])
-    return excerpt + f"\n完整工具返回：{path}", {**diagnostic, "raw_output_path": str(path)}
+    rendered = diagnostic["failure_summary"] + "\n" + text if diagnostic else text
+    return rendered, {**diagnostic, "raw_output_path": str(path)}
 
 
 def browser_failure(tool: str, text: str) -> dict[str, str]:

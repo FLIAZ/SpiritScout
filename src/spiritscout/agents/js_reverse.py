@@ -7,6 +7,7 @@ import json
 import re
 import ssl
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -16,10 +17,12 @@ from spiritscout.agents.sub.base import RoutePlan, StepResult, SubAgent
 from spiritscout.blackboard.convergence import ConvergenceEngine
 from spiritscout.blackboard.exploration import execute as graph_execute
 from spiritscout.blackboard.hypotheses import upsert as upsert_hypothesis
+from spiritscout.core.cleanup import finish_cleanup
 from spiritscout.core.exceptions import ScopeViolation
 from spiritscout.core.ids import new_id
 from spiritscout.core.models import AgentType, Asset, BlackboardLayer
 from spiritscout.resources.session_secrets import SessionSecrets, redact_known
+from spiritscout.tools.js_static import requests as static_requests
 from spiritscout.traffic.proxy import tool_environment
 
 _SENSITIVE = re.compile(r'''(?i)(?:["']?)(api[_-]?key|access[_-]?token|token|cookie|(?:client[_-]?)?secret|secret[_-]?key|access[_-]?key|private[_-]?key|password|authorization)(?:["']?)\s*[:=]\s*(["'])([^"'\n]{4,})\2''')
@@ -73,25 +76,26 @@ def analyze_script(text, url, vault):
         return match.group(0)
     _SENSITIVE.sub(replace, text)
     sanitized = vault.redact(text)
-    routes = sorted(set(re.findall(r'''["'](/api/[^"'\s]+)["']''', sanitized)))
     maps = re.findall(r'[#@]\s*sourceMappingURL=([^\s]+)', sanitized)
     parameters = sorted(set(re.findall(r'[?&]([A-Za-z_$][\w$-]*)=', sanitized)))
     config_keys = sorted(set(re.findall(r'''["']([A-Za-z_$][\w$-]*)["']\s*:''', sanitized)))
     crypto_calls = sorted(set(re.findall(r'(?:CryptoJS\.[A-Za-z0-9_.]+|crypto\.subtle\.[A-Za-z]+|\batob|\bbtoa)\s*(?=\()', sanitized)))
-    endpoint_hints: list[dict[str, str]] = []
-    for match in re.finditer(r'''(?is)\bfetch\s*\(\s*(["'])([^"'\n]+)\1(?:\s*,\s*\{(.{0,800}?)\})?''', sanitized):
-        options = match.group(3) or ''
-        method = re.search(r'''(?i)\bmethod\s*:\s*["']([A-Z]+)["']''', options)
-        endpoint_hints.append({'route': match.group(2), 'method': (method.group(1).upper() if method else 'GET'),
-                               'source': 'fetch'})
-    for match in re.finditer(r'''(?i)\baxios\.(get|post|put|patch|delete|head|options)\s*\(\s*(["'])([^"'\n]+)\2''', sanitized):
-        endpoint_hints.append({'route': match.group(3), 'method': match.group(1).upper(),
-                               'source': 'axios'})
+    parsed = static_requests(sanitized)
     return {'script_url': url, 'sha256': hashlib.sha256(text.encode()).hexdigest(),
-            'routes': routes, 'source_maps': [urljoin(url, item) for item in maps],
-            'endpoint_hints': endpoint_hints,
+            'source_maps': [urljoin(url, item) for item in maps],
+            **parsed,
             'parameters': parameters, 'config_keys': config_keys, 'algorithm_calls': crypto_calls,
             'secrets': secrets, 'verification_status': 'unverified'}
+
+
+async def _analyze_script(text, url, vault):
+    worker = asyncio.create_task(asyncio.to_thread(analyze_script, text, url, vault))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # 解析线程结束后才释放会话资源；取消等待不代表线程已退出。
+        await finish_cleanup(worker)
+        raise
 
 
 def _http_url(value: str, base: str) -> str | None:
@@ -122,15 +126,18 @@ def _endpoint(value: str, script_url: str) -> tuple[str, list[str], dict[str, st
     return clean, params, {name: 'query' for name in params}
 
 
-def _route_observations(intelligence: dict) -> list[dict[str, str]]:
-    observations: dict[tuple[str, str], dict[str, str]] = {}
+def _route_observations(intelligence: dict) -> list[dict[str, Any]]:
+    observations: dict[tuple[str, str], dict[str, Any]] = {}
     observed_routes: set[str] = set()
     for item in intelligence.get('endpoint_hints', []):
         if not isinstance(item, dict) or not str(item.get('route') or '').strip():
             continue
         route = str(item['route'])
         method = str(item.get('method') or 'UNKNOWN').upper()
-        observations[(route, method)] = {'route': route, 'method': method,
+        previous = observations.get((route, method), {})
+        observations[(route, method)] = {**item, 'route': route, 'method': method,
+                                         'param_locations': {**previous.get('param_locations', {}),
+                                                             **item.get('param_locations', {})},
                                          'source': str(item.get('source') or 'js_static')}
         observed_routes.add(route)
     for route in intelligence.get('routes', []):
@@ -141,7 +148,7 @@ def _route_observations(intelligence: dict) -> list[dict[str, str]]:
     return list(observations.values())
 
 
-def _is_api_observation(observation: dict[str, str], script_url: str) -> bool:
+def _is_api_observation(observation: dict[str, Any], script_url: str) -> bool:
     """只有真实调用点或明确 API 路径才进入 endpoint 资产池。"""
     route = str(observation.get('route') or '').strip()
     source = str(observation.get('source') or '')
@@ -154,6 +161,11 @@ def _is_api_observation(observation: dict[str, str], script_url: str) -> bool:
     if source in {'fetch', 'axios', 'xhr', 'websocket'}:
         return path not in {'', '/'}
     return path.startswith('/api/') or path in {'/api', '/graphql'}
+
+
+def _hint_digest(intelligence: dict, limit: int = 80) -> list[dict]:
+    return [{key: hint[key] for key in ('route', 'method', 'source', 'param_locations') if hint.get(key)}
+            for hint in _route_observations(intelligence)[:limit]]
 
 
 class JSReverseAgent(SubAgent):
@@ -187,7 +199,9 @@ class JSReverseAgent(SubAgent):
         if not result.get('ok'):
             raise ValueError(result.get('error') or '资产关系写入失败')
 
-    def _publish_hypotheses(self, script_id: str, analysis: dict) -> None:
+    def _publish_hypotheses(self, script_id: str, analysis: dict, *,
+                            endpoint_refs: dict[str, list[str]] | None = None,
+                            request_base: str = '') -> None:
         hypotheses = analysis.get('hypotheses') if isinstance(analysis, dict) else None
         if not isinstance(hypotheses, list):
             return
@@ -212,9 +226,11 @@ class JSReverseAgent(SubAgent):
                 continue
             if not text:
                 continue
+            endpoint = _endpoint(subject, request_base) if subject and request_base else None
+            related = (endpoint_refs or {}).get(endpoint[0], []) if endpoint else []
             upsert_hypothesis(
                 self.ctx.blackboard, claim=text, subject=subject or script_ref,
-                test_type=test_type, asset_refs=[script_ref], evidence_refs=[script_ref],
+                test_type=test_type, asset_refs=[script_ref, *related], evidence_refs=[script_ref],
                 expected_signal=expected_signal, counter_signal=counter_signal,
                 next_minimal_experiment=next_experiment,
                 stop_condition=stop_condition, technical_basis=technical_basis,
@@ -230,17 +246,32 @@ class JSReverseAgent(SubAgent):
         # 模型推测属于待验证探索节点，不作为脚本资产的事实属性保存。
         asset_analysis.pop('hypotheses', None)
         observations = _route_observations(intelligence)
+        request_base = str(intelligence.get('document_url') or script_url)
+        relative_unknown = 0
+        def endpoint_for(observation):
+            value = observation['route']
+            # fetch 的相对路径属于文档上下文，独立脚本地址不能替代页面基址。
+            if not intelligence.get('document_url') and not value.startswith(('/', 'http://', 'https://')):
+                return None
+            return _endpoint(value, request_base)
+
+        static_analysis = dict(intelligence.get('static_analysis') or {})
+        if not intelligence.get('document_url'):
+            relative_unknown = sum(not item['route'].startswith(('/', 'http://', 'https://'))
+                                   for item in observations)
+        if relative_unknown:
+            static_analysis.update(partial=True, unresolved_base_calls=relative_unknown)
         routes: list[str] = []
         for observation in observations:
             if not _is_api_observation(observation, script_url):
                 continue
-            endpoint = _endpoint(observation['route'], script_url)
+            endpoint = endpoint_for(observation)
             if endpoint and _within(endpoint[0], scope) and endpoint[0] not in routes:
                 routes.append(endpoint[0])
         endpoint_count = sum(
             1 for observation in observations
             if _is_api_observation(observation, script_url)
-            if (endpoint := _endpoint(observation['route'], script_url)) is not None
+            if (endpoint := endpoint_for(observation)) is not None
             and _within(endpoint[0], scope)
         )
         attrs = {
@@ -256,6 +287,9 @@ class JSReverseAgent(SubAgent):
             'algorithm_calls': intelligence.get('algorithm_calls', []),
             'secrets': intelligence.get('secrets', []),
             'analysis': asset_analysis,
+            'static_analysis': static_analysis,
+            'stored_sha256': intelligence.get('stored_sha256', intelligence.get('sha256', '')),
+            'document_url': intelligence.get('document_url', ''),
             'verification_status': 'unverified',
         }
         if source_map_url:
@@ -268,26 +302,32 @@ class JSReverseAgent(SubAgent):
             asset_id=new_id('asset'), asset_type='script', value=script_url,
             fingerprint={'sha256': intelligence.get('sha256', '')},
             attrs=attrs, source_agent=self.agent_id))
+        endpoint_refs: dict[str, list[str]] = {}
         for observation in observations:
             if not _is_api_observation(observation, script_url):
                 continue
-            endpoint = _endpoint(observation['route'], script_url)
+            endpoint = endpoint_for(observation)
             if endpoint is None or not _within(endpoint[0], scope):
                 continue
             value, params, locations = endpoint
+            locations.update(observation.get('param_locations') or {})
+            params = list(dict.fromkeys([*params, *locations]))
             endpoint_id = self._merge_asset(Asset(
                 asset_id=new_id('asset'), asset_type='endpoint', value=value,
                 attrs={'method': observation['method'], 'params': params,
                        'param_locations': locations, 'source': 'js_static',
                        'sources': ['js_static'],
                        'discovery': observation['source'],
+                       'source_location': {key: observation[key] for key in ('line', 'column', 'location_source') if key in observation},
                        'source_script_url': script_url,
                        'source_script_urls': [script_url],
                        'verification_status': 'unverified'},
                 source_agent=self.agent_id))
             self._link(script_id, endpoint_id, 'exposes')
+            endpoint_refs.setdefault(value, []).append(self._asset_ref(endpoint_id))
         if isinstance(analysis, dict):
-            self._publish_hypotheses(script_id, analysis)
+            self._publish_hypotheses(script_id, analysis, endpoint_refs=endpoint_refs,
+                                     request_base=request_base)
         return script_id, len(routes)
 
     async def execute_step(self, task, route, plan, step):
@@ -306,6 +346,7 @@ class JSReverseAgent(SubAgent):
             options.update(proxy=env['HTTPS_PROXY'], verify=ssl.create_default_context(cafile=env['SSL_CERT_FILE']))
         async with httpx.AsyncClient(**options) as client:
             digests = {}
+            source_info = {}
             resolved_urls = {}
             async def read(url):
                 pause = getattr(self.ctx, 'pause_gate', None)
@@ -361,6 +402,7 @@ class JSReverseAgent(SubAgent):
                         digests[url] = digests[current] = digest
                         resolved_urls[url] = current
                         text = body.decode('utf-8', errors='replace')
+                        source_info[url] = source_info[current] = {'source_bytes': total, 'source_complete': not large}
                         if large:
                             text += '\n/* SpiritScout large-script excerpts */\n' + b'\n'.join(excerpts).decode(
                                 'utf-8', errors='replace')
@@ -383,7 +425,7 @@ class JSReverseAgent(SubAgent):
                             continue
                     try:
                         text = entry if url == entry_url else await read(url)
-                        intelligence = analyze_script(text, url, vault)
+                        intelligence = await _analyze_script(text, url, vault)
                     except (httpx.HTTPError, ValueError) as exc:
                         skipped.append(url)
                         self.ctx.audit.log('js.script_failed', self.agent_id, {
@@ -391,7 +433,11 @@ class JSReverseAgent(SubAgent):
                             'detail': str(exc)[:200],
                         })
                         continue
+                    intelligence['stored_sha256'] = intelligence['sha256']
                     intelligence['sha256'] = digests[url]
+                    intelligence['document_url'] = '' if urlsplit(entry_url).path.endswith(('.js', '.mjs')) else entry_url
+                    intelligence['static_analysis'].update(source_info[url])
+                    intelligence['static_analysis']['partial'] |= not source_info[url]['source_complete']
                     intelligence['script_ref'] = vault.save(text, source=urljoin(url, '/'), kind='js_source')['secret_ref']
                     # 模型只读已识别秘密替换后的脚本，逆向解释与静态证据分开保存。
                     safe_source = await asyncio.to_thread(redact_known, workspace, text)
@@ -403,10 +449,12 @@ class JSReverseAgent(SubAgent):
                                        'counter_signal、next_minimal_experiment、stop_condition；若有已观察技术、版本、'
                                        'CVE 或本地模板依据，放入 technical_basis，不得凭空编造。',
                         'script_url': url, 'script_ref': intelligence['script_ref'],
+                        'document_url': intelligence['document_url'],
                         'source': analysis_source,
-                        'partial_source': len(safe_source) > len(analysis_source),
+                        'partial_source': intelligence['static_analysis']['partial'] or len(safe_source) > len(analysis_source),
+                        'static_analysis': intelligence['static_analysis'],
                         'static_observations': {
-                            'endpoint_hints': intelligence.get('endpoint_hints', [])[:80],
+                            'endpoint_hints': _hint_digest(intelligence),
                             'parameters': intelligence.get('parameters', [])[:80],
                             'config_keys': intelligence.get('config_keys', [])[:80],
                             'algorithm_calls': intelligence.get('algorithm_calls', [])[:40],
@@ -419,7 +467,8 @@ class JSReverseAgent(SubAgent):
                                      "evidence_ref": self._asset_ref(script_id),
                                      "script_ref": intelligence["script_ref"],
                                      "sha256": intelligence["sha256"],
-                                     "endpoint_hints": intelligence.get("endpoint_hints", [])[:40],
+                                     "endpoint_hints": _hint_digest(intelligence, 40),
+                                     'static_analysis': intelligence['static_analysis'],
                                      "unknowns": (analysis or {}).get("unknowns", [])})
                     for map_url in intelligence['source_maps']:
                         if not readable(map_url):
@@ -447,8 +496,9 @@ class JSReverseAgent(SubAgent):
                                 if not isinstance(source, str):
                                     continue
                                 source_url = f'{map_url}#source-{index}'
-                                item = analyze_script(source, source_url, vault)
+                                item = await _analyze_script(source, source_url, vault)
                                 item['script_ref'] = vault.save(source, source=urljoin(url, '/'), kind='js_source')['secret_ref']
+                                item['document_url'] = intelligence['document_url']
                                 item['source_map_url'] = map_url
                                 item['source_index'] = index
                                 declared = str(sources[index]) if index < len(sources) else ''

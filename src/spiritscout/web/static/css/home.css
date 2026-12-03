@@ -147,7 +147,7 @@ input:checked ~ .mode-check { border: 4px solid var(--accent); background: var(-
 @media (max-width: 860px) { #app { grid-template-rows: auto 1fr; } }
 
 #view-home .ctf-types { border: 0; border-radius: 0; padding: 0;
-  margin: 18px 18px 0; min-width: 0; background: transparent; }
+  margin: 0; min-width: 0; background: transparent; }
 #view-home .ctf-types[hidden] { display: none; }
 #view-home .ctf-types legend { color: var(--ink); font-size: 12px; font-weight: 600; padding: 0 5px; }
 #view-home .ctf-types legend small { color: var(--ink-3); font-size: 10px; font-weight: 400; margin-left: 6px; }
@@ -180,6 +180,7 @@ input:checked ~ .mode-check { border: 4px solid var(--accent); background: var(-
 #view-home .ctf-challenge-head p { margin: 4px 0 0; color: var(--ink-2); font-size: 11px; line-height: 1.6; }
 #view-home .ctf-challenge-badge { margin-left: auto; padding: 3px 8px; border: 1px solid var(--line); border-radius: 20px; color: var(--ink-2); font-size: 10px; white-space: nowrap; }
 #view-home .ctf-challenge-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; padding: 18px; }
+#view-home .ctf-challenge-wide { grid-column: 1 / -1; }
 #view-home .ctf-challenge-field { display: grid; align-content: start; gap: 8px; min-width: 0; margin: 0; }
 #view-home .ctf-challenge-field > span { color: var(--ink); font-size: 12px; font-weight: 550; }
 #view-home .ctf-challenge-field small { margin-left: 5px; color: var(--ink-3); font: 10px var(--mono); font-weight: 400; }

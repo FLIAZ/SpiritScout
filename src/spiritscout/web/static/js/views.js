@@ -3,6 +3,7 @@
 const TABS = ["chat", "files", "topo", "assets", "opportunities", "challenges", "vulns", "flags", "experience", "traffic", "background", "events", "deliverables", "report", "delivery", "records"];
 const STEERING_STATUS_CN = {delivered: I18n.t("已投递"), accepted: I18n.t("计划执行"), completed: I18n.t("已报告完成"), blocked: I18n.t("执行受阻")};
 function openSession(id) {
+  if (typeof ResearchPlan !== 'undefined') ResearchPlan.reset();
   if (typeof ComposerCommands !== "undefined") ComposerCommands.reset();
   if (typeof AssetSecretViewer !== "undefined") AssetSecretViewer.close();
   if (S.cur !== id) {
@@ -110,6 +111,7 @@ async function refreshState() {
     SessionFiles.sync(state.session);
     if (typeof ComposerModels !== "undefined") ComposerModels.sync();
     renderSessionHead(); renderChips(); renderApprovals(); renderQuestions();
+    if (typeof ResearchPlan !== 'undefined') ResearchPlan.render();
     if (S.tab === "topo") drawTopo();
     if (S.tab === "assets") renderAssetLibrary();
     if (S.tab === "opportunities") renderOpportunities();
@@ -431,6 +433,11 @@ function showSessionReportTab(mode) {
   const report = $('#s-tabs [data-tab="report"]');
   if (report) report.hidden = !mode || mode === "src";
 }
+document.addEventListener("click", event => {
+  const menu = $("#session-more");
+  if (menu?.open && !menu.contains(event.target)) menu.open = false;
+}, true);
+
 function renderSessionHead() {
   const s = S.state.session;
   showSessionReportTab(s.mode);
@@ -478,9 +485,12 @@ function renderSessionHead() {
     : I18n.t("Enter 发送 · Shift+Enter 换行 · 发送后继续对话");
   if(s.side_session) $("#comp-input").placeholder=I18n.t`与 ${agentName(s.side_session.agent)} 继续旁路对话，补充任务或线索…`;
   const moreOpen = $("#session-more")?.open || false;
+  const reportTitle = String(s.title || s.target || s.session_id || "")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").trim().replace(/[. ]+$/, "") || I18n.t("报告");
+  const reportName = /\.md$/i.test(reportTitle) ? reportTitle : `${reportTitle}.md`;
   $("#s-ops").innerHTML = I18n.html`
     <details class="session-more" id="session-more" ${moreOpen ? "open" : ""}><summary class="action-icon" title="更多操作" aria-label="更多操作"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary><div class="session-more-menu">
-      ${s.mode === "src" ? "" : I18n.html`<a class="btn sm" href="/api/sessions/${encodeURIComponent(S.cur)}/report/download" download="${I18n.t("报告.md")}">下载报告</a>`}
+      ${s.mode === "src" ? "" : I18n.html`<a class="btn sm" href="/api/sessions/${encodeURIComponent(S.cur)}/report/download" download="${esc(reportName)}">下载报告</a>`}
       <a class="btn sm" href="/api/sessions/${encodeURIComponent(S.cur)}/audit/download" download>导出审计</a>
       <button class="btn sm" id="op-storage">清理存储</button>
       ${running ? I18n.html`<button class="btn danger sm" id="op-stop">结束任务</button>` : ""}
@@ -535,7 +545,9 @@ function renderChips() {
     firstChip,
     [I18n.t("收录漏洞"), v.accepted || 0], [I18n.t("候选/核验中"), (v.candidate || 0) + (v.verifying || 0)],
     ["Flag", flagChipValue(st.flags)],
-    [I18n.t("主控轮次"), rounds],
+    st.session.mode === "ctf" || st.execution_style === "continuous"
+      ? [I18n.t("在途任务"), (st.tasks || []).filter(task => ["pending", "dispatched", "running"].includes(task.status)).length]
+      : [I18n.t("主控轮次"), rounds],
     ["Token", tokens != null ? Number(tokens).toLocaleString(I18n.dateLocale) : "—"],
   ].map(([k, x]) => `<div class="chip"><b>${x}</b>${k}</div>`).join("");
 }
@@ -1071,7 +1083,7 @@ function traceRow(e, body, cls = "") {
   return `<div class="tl ${cls}${agentCls}" data-agent="${esc(actor)}">
     <time class="t">${esc(traceClock(e.ts))}</time><div class="b">${body}</div></div>`;
 }
-function traceAppend(e, body, cls = "") {
+function traceAppend(e, body, cls = "", reveal = "") {
   const box = traceRenderTarget || window.TraceViewport?.sink || $("#trace-box");
   box.querySelector(".empty-note")?.remove();
   box.insertAdjacentHTML("beforeend", traceRow(e, body, cls));
@@ -1081,7 +1093,13 @@ function traceAppend(e, body, cls = "") {
   row.dataset.eventTs = e.ts || "";
   row.dataset.eventType = e.type || "";
   row.dataset.agent = String(e.actor || "");
-  if (!traceRenderTarget) window.TraceViewport?.append(row);
+  if (!traceRenderTarget) {
+    window.TraceViewport?.append(row);
+    if (reveal && typeof StreamText !== "undefined") {
+      const target = row.querySelector(reveal);
+      if (target) StreamText.reveal(target);
+    }
+  }
   return row;
 }
 let traceScrollFrame = null, traceForceScroll = false;
@@ -1228,6 +1246,50 @@ function tracePush(e, {observe = true, eventId = null, animate = observe} = {}) 
   if (/^model\.(retry_scheduled|retrying|call|failed|cancelled)$/.test(e.type)) traceRetryStatus(e);
   if (typeof TaskTrace !== "undefined" && !sideSession && TaskTrace.push(e, eventId, {animate: animate && !traceRenderTarget})) return;
   switch (e.type) {
+    case "master.reply_stream": {
+      const rows = window.TraceViewport?.rows() || [...box.querySelectorAll(".tl")];
+      let row = rows.find(row => row.dataset.replyStream === d.stream_id);
+      if (d.status !== "generating") {
+        if (row) {
+          row.hidden = true;
+          row.replaceChildren();
+        }
+        break;
+      }
+      if (!row) {
+        row = traceAppend(e, I18n.html`<i class="seal" aria-label="灵枢">灵</i><div class="bubble">
+          <div class="who">灵枢</div><div class="btxt md"></div>
+          <div class="reply-steering"></div></div>`, "tl-master tl-conv");
+        row.dataset.replyStream = d.stream_id;
+      }
+      row.hidden = false;
+      if (!row.querySelector(".btxt")) {
+        row.innerHTML = '<div class="b"><div class="bubble"><div class="who">' + esc(I18n.t("灵枢"))
+          + '</div><div class="btxt md"></div><div class="reply-steering"></div></div></div>';
+      }
+      const fields = d.fields || {};
+      const render = (target, text) => {
+        if (typeof StreamText !== "undefined") StreamText.markdown(target, mdRender(text), {animate: animate && !traceRenderTarget});
+        else target.innerHTML = mdRender(text);
+      };
+      render(row.querySelector(".btxt"), fields.reply || "");
+      const hints = row.querySelector(".reply-steering");
+      for (const [key, hint] of Object.entries(fields)) {
+        const match = /^steering\/(\d+)\/hint$/.exec(key);
+        if (!match) continue;
+        const index = match[1];
+        let target = hints.querySelector('[data-hint="' + index + '"]');
+        if (!target) {
+          target = document.createElement("div");
+          target.dataset.hint = index;
+          target.className = "tl-reply md";
+          hints.append(target);
+        }
+        render(target, I18n.t("正在拟定转达") + " → " + (fields["steering/" + index + "/agent"] || "") + "\n\n" + hint);
+      }
+      traceScroll();
+      break;
+    }
     case "context.compaction_requested":
       traceAppend(e, I18n.html`<div class="m">已请求手动压缩，等待下一次模型调用。</div>`, "tl-sys");
       break;
@@ -1509,8 +1571,24 @@ function tracePush(e, {observe = true, eventId = null, animate = observe} = {}) 
     case "ring.steer":
       traceAppend(e, I18n.html`<div class="hd"><span class="who">灵枢</span>
         <span class="k">→ ${esc(agentName(d.agent))}</span></div>
-        <div class="tl-reply md">${mdRender(d.hint || "")}</div>`, "tl-master");
+        <div class="tl-reply md">${mdRender(d.hint || "")}</div>`, "tl-master",
+        animate && String(d.source_id || "").startsWith("user:") ? ".tl-reply" : "");
       break;
+    case "agent.guidance_requested":
+      traceAppend(e, `<div class="hd"><span class="who">${esc(agentName(d.agent || actor))}</span>
+        <span class="k">${esc(I18n.t("向灵枢求助"))}</span></div>
+        <div class="tl-reply md">${mdRender(d.question || "")}</div>`, "tl-master");
+      break;
+    case "master.hint":
+    case "master.guidance_answered": {
+      const target=d.task_id && typeof TaskTrace!=="undefined"
+        ? TaskTrace.progressSnapshot().find(task=>task.task_id===d.task_id) : null;
+      const recipient=d.agent ? agentName(d.agent) : target ? actorName(target.actor) : "";
+      traceAppend(e, `<div class="hd"><span class="who">${esc(I18n.t("灵枢"))}</span>
+        <span class="k">${esc(d.error ? I18n.t("本次求助已结束") : I18n.t("参考提示"))}${recipient ? ` → ${esc(recipient)}` : ""}</span></div>
+        <div class="tl-reply md">${mdRender(d.error || d.hint || "")}</div>`, "tl-master");
+      break;
+    }
     case "ring.steer_feedback":
       traceAppend(e, I18n.html`<div class="hd"><span class="who">${esc(agentName(e.actor))}</span>
         <span class="k">督导回执 · ${esc(STEERING_STATUS_CN[d.status] || d.status || "")}</span></div>
@@ -1526,6 +1604,13 @@ function tracePush(e, {observe = true, eventId = null, animate = observe} = {}) 
           <div class="ang">→ ${esc(verdict)}${d.rationale ? ` · ${esc(d.rationale)}` : ""}</div>`, "tl-master");
       } else if (d.action === "dispatch_plan" || d.action === "dispatch_plan_skipped") {
         traceAppend(e, I18n.html`<div class="m">灵枢已定下发计划（任务复杂度 · 路线预算 · 思考强度）</div>`, "tl-sys");
+      } else if (d.action === "investigation_update") {
+        const count = Array.isArray(d.new_nodes) ? d.new_nodes.length : 0;
+        const label = d.status === "finish" ? I18n.t("调查结束")
+          : d.status === "wait" ? I18n.t("等待调查结果") : I18n.t("调整调查方向");
+        traceAppend(e, `<div class="hd"><span class="who">${esc(actorName(actor))}</span>
+          <span class="k">${esc(label)}${count ? I18n.t` · ${count} 个新增分支` : ""}</span></div>
+          ${d.analysis ? `<div class="ang">${esc(String(d.analysis))}</div>` : ""}`, "tl-master");
       } else if (d.action === "meta_plan") {
         const n = Array.isArray(d.new_nodes) ? d.new_nodes.length : 0;
         traceAppend(e, I18n.html`<div class="hd"><span class="who">${esc(actorName(actor))}</span>
@@ -1554,7 +1639,8 @@ function tracePush(e, {observe = true, eventId = null, animate = observe} = {}) 
       // Agent 直达回复采用统一正文，名章与角色名标识来源。
       traceAppend(e, I18n.html`<i class="seal" aria-label="灵枢">灵</i><div class="bubble">
         <div class="who">灵枢</div>
-        <div class="btxt md">${mdRender(d.text || "")}</div></div>`, "tl-master tl-conv");
+        <div class="btxt md">${mdRender(d.text || "")}</div></div>`, "tl-master tl-conv",
+        animate ? ".btxt" : "");
       break;
     case "master.reply_failed":
       // 应答通道失败必须可见——否则用户消息像被吞掉

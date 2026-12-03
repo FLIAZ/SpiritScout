@@ -307,6 +307,20 @@ def page(workspace: Path, *, before: int | None = None, limit: int = 50,
             "next_before": items[-1]["id"] if items else None}
 
 
+def evidence_source(workspace: Path, record_id: int) -> dict[str, Any] | None:
+    """覆盖与收口只取来源元数据，不读取请求/响应正文。"""
+    with _connect(workspace) as conn:
+        if conn is None:
+            return None
+        fields = {row[1] for row in conn.execute('PRAGMA table_info(exchanges)')}
+        identity = 'identity_id' if 'identity_id' in fields else "'' AS identity_id"
+        row = conn.execute(
+            f"SELECT method,status,error,invocation_id,{identity},"
+            "json_extract(detail,'$.response_complete') AS response_complete FROM exchanges WHERE id=?",
+            (record_id,)).fetchone()
+    return dict(row) if row else None
+
+
 def detail(workspace: Path, record_id: int) -> dict[str, Any] | None:
     with _connect(workspace) as conn:
         row = None if conn is None else conn.execute(

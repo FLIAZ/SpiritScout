@@ -28,7 +28,8 @@ class AuditStream:
             self.public_raw = self.public_sent = ""
             self.audit.log("agent.delta", self.actor, {
                 "call_id": self.call["call_id"], "route": self.call.get("route_id", ""),
-                "task_id": self.call.get("task_id", ""), "kind": "reset", "text": ""})
+                "task_id": self.call.get("task_id", ""), "kind": "reset", "text": "",
+                "public": self.call.get("response_format") == "json"})
             return
         # 参数碎片不进入普通审计；工具参数继续走原有加密台账。
         if kind not in {"text", "reasoning"} or not text:
@@ -60,23 +61,25 @@ class AuditStream:
         self.last = time.monotonic()
         if text:
             self.emitted = True
-        # JSON 决策的 text 是机器协议，不是公开正文；完整响应会在
-        # chat_decision 收尾时经 publish_progress 提取显式 progress/commentary。
-        # reasoning 仍写审计供工作台实时观察，正文按 call 元数据整体过滤。
-        if self.call.get("response_format") == "json" and self.kind == "text":
-            return
         if self.kind == "text":
             from spiritscout.gateway.progress import parse_public_progress
 
             self.public_raw += text
-            public = parse_public_progress(self.public_raw).get("text", "")
+            if self.call.get("response_format") == "json":
+                from spiritscout.gateway.reply_stream import preview_fields
+
+                fields = preview_fields(self.public_raw, top_level=('progress', 'commentary'), steering=False)
+                public = '\n\n'.join(dict.fromkeys(fields[key] for key in ('progress', 'commentary') if fields.get(key)))
+            else:
+                public = parse_public_progress(self.public_raw).get("text", "")
             text = public[len(self.public_sent):] if public.startswith(self.public_sent) else ""
             self.public_sent += text
         for start in range(0, len(text), 4000):
             self.audit.log("agent.delta", self.actor, {
                 "call_id": self.call["call_id"], "route": self.call.get("route_id", ""),
                 "task_id": self.call.get("task_id", ""), "kind": self.kind,
-                "text": text[start:start + 4000]})
+                "text": text[start:start + 4000],
+                **({"public": True} if self.kind == 'text' and self.call.get('response_format') == 'json' else {})})
 
 
 class ModelWait:

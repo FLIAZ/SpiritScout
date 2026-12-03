@@ -337,7 +337,11 @@ async def http_probe(
             # 会话通道按独立下载上限读取正文；展示窗口不再决定是否停止下载。
             # 仍使用有界解压，避免压缩响应绕过正文上限；旧无工作区调用沿用原窗口。
             cap_bytes = http_max_body_bytes if workspace_root else max(1000, max_output_chars) * 4
-            content, body_truncated = await _response_window(resp, cap_bytes)
+            # HEAD/无正文状态的压缩头描述所选表示，并不要求存在压缩数据流。
+            if current_method == "HEAD" or resp.status_code in {204, 205, 304}:
+                content, body_truncated = b"", False
+            else:
+                content, body_truncated = await _response_window(resp, cap_bytes)
             got = len(content)
             await resp.aclose()
             final_status = resp.status_code
@@ -753,19 +757,15 @@ BUILTIN_SPECS: dict[str, ToolSpec] = {
 
 async def asset_memory_lookup(host: str, query: str = "", offset: int = 0, *, guard: ScopeGuard,
                               resources=None, **kwargs) -> ToolResult:
-    """只读共享观测；历史记录不代表授权，也不代表当前目标已复核。"""
-    host = host.strip().lower()
-    if not host or resources is None:
-        return ToolResult(tool="asset_memory_lookup", ok=False, error="需要主机名和已装配的共享资产库")
-    import json
+    """旧工具名兼容相同的来源校验，不绕过显式引用契约。"""
+    from spiritscout.tools.history import history_lookup
 
-    result = resources.assets(query=query, host=host, offset=max(0,int(offset)), limit=20)
-    return ToolResult(tool="asset_memory_lookup", ok=True,
-                      stdout=json.dumps({**result, "notice": "历史参考，不能沿用旧授权或声称本次已验证"}, ensure_ascii=False),
-                      parsed={"count": len(result["items"])})
+    result = await history_lookup('assets', query=query, host=host, offset=offset, resources=resources, **kwargs)
+    result.tool = 'asset_memory_lookup'
+    return result
 
 
 BUILTIN_SPECS["asset_memory_lookup"] = ToolSpec(
     name="asset_memory_lookup", kind=ToolKind.BUILTIN, description="只读跨会话资产历史，按需复核时效",
-    allowed_params={"host", "query", "offset"}, required_params=("host",),
+    allowed_params={"host", "query", "offset", "history_sources"}, required_params=("host",),
     target_params=("host",), risk=RiskLevel.READONLY)

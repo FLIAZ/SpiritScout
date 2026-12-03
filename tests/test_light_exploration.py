@@ -14,7 +14,7 @@ from test_single_executor import context
 from spiritscout.agents.sub.base import RoutePlan
 from spiritscout.blackboard import Blackboard
 from spiritscout.core.audit import AuditLogger
-from spiritscout.core.models import BlackboardLayer, RunMode, Task
+from spiritscout.core.models import AgentType, BlackboardLayer, RunMode, Task
 from spiritscout.ctf.agents import CTFBaseAgent, _ToolOutcome
 from spiritscout.ctf.flags import FlagManager
 from spiritscout.ctf.light_exploration import record_progress
@@ -27,8 +27,162 @@ from spiritscout.web.process_graph import project_blackboard
 
 
 class LightExplorationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cloud_inline_discovery_shares_action_round_without_reporting_tool_or_retry(self):
+    def test_local_pwn_capability_and_remote_failure_stay_visible_after_new_attempts(self):
+        from spiritscout.blackboard.exchange import execute
+        from spiritscout.blackboard.research import ensure_contract, snapshot
+        from spiritscout.ctf.light_exploration import refresh_context
+        from spiritscout.tools.invocation import ExecutionScope
+        from spiritscout.tools.spec import ToolResult
+
+        self.agent.ctx.journal.begin('local-proof', 'sandbox_exec', 'local-digest', 'never',
+            scope=ExecutionScope(task_id='one', environment_id='local-executable'))
+        self.agent.ctx.journal.transition('local-proof', 'succeeded', result=ToolResult(
+            tool='sandbox_exec', ok=True, stdout='local primitive verified; synthetic test secret'))
+
+        def attempt(text, state, conditions, reason='', evidence=None):
+            result = execute(self.bb, 'exploration_write', {
+                'node_type': 'attempt', 'text': text, 'state': state, 'reason': reason,
+                'criteria': {'conditions': conditions, 'validity': 'valid',
+                             'outcome': 'supporting' if state == 'supported' else 'inconclusive'},
+                'evidence_refs': evidence or []}, actor='fixture', agent_type=AgentType.CTF_PWN)
+            self.assertTrue(result['ok'], result)
+            return result['blackboard_ref']
+
+        local = attempt('本地利用', 'supported',
+            'ELF sha=original; libc sha=provided; exploit.py sha=working; process()，本地测试值', evidence=['local-proof'])
+        remote = attempt('远程容器复现', 'blocked', 'remote(host,port); banner 已收到；等待目标提示符',
+                         '首次提示符同步前 EOF，尚未验证远程泄漏，不能否定本地原语')
+        local_ref = f'topology:{local["record_id"]}@1'
+        remote_ref = f'topology:{remote["record_id"]}@1'
+        state = {'messages': []}
+        value = {'text': '本地已验证，保留利用并校准远程交互', 'exploration': {
+            'intent': '适配已有利用到赛题远程容器', 'attempt': '比较首次交互',
+            'mechanism': {'objective': '取得远程容器真实答案',
+                          'capability_refs': [local_ref, 'local-proof', remote_ref],
+                          'remaining_unknowns': ['远程首个交互边界为何 EOF']}}}
+        source = {'task_id': 'one', 'route_id': 'r'}
+        self.assertTrue(record_progress(self.bb, state, value, actor='fixture', agent_type=AgentType.CTF_PWN,
+                                        source=source)['ok'])
+        for index in range(8):
+            update = {'text': '继续核对', 'exploration': {'intent': '适配已有利用到赛题远程容器',
+                                                       'attempt': f'额外观察 {index}'}}
+            record_progress(self.bb, state, update, actor='fixture', agent_type=AgentType.CTF_PWN, source=source)
+        refresh_context(self.bb, state)
+        ensure_contract(state, self.bb)
+        model = json.loads(state['messages'][-1]['content'])
+        basis = {item['ref']: item for item in model['capability_basis']}
+        self.assertEqual(basis[local_ref]['observation']['state'], 'supported')
+        self.assertIn('exploit.py sha=working', basis[local_ref]['observation']['criteria']['conditions'])
+        self.assertIn('EOF', basis[remote_ref]['observation']['reason'])
+        self.assertEqual(basis['local-proof']['source']['environment_id'], 'local-executable')
+        self.assertEqual(snapshot(self.bb)['items'][0]['capability_basis'], model['capability_basis'])
+        prefix = copy.deepcopy(state['messages'])
+        ensure_contract(state, self.bb)
+        self.assertEqual(state['messages'], prefix, '未变化的本地/远程依据不能每轮重复注入')
+
+        model_version = model['blackboard_ref']['version']
+        updated = execute(self.bb, 'exploration_write', {
+            'record_id': remote['record_id'], 'version': 1, 'node_type': 'attempt', 'text': '远程容器复现',
+            'state': 'blocked', 'reason': '提示符同步已修正，现在首个泄漏值不匹配；需要校准目标运行库'},
+            actor='fixture', agent_type=AgentType.CTF_PWN)
+        self.assertTrue(updated['ok'], updated)
+        ensure_contract(state, self.bb)
+        revised = json.loads(state['messages'][-1]['content'])
+        self.assertEqual(revised['blackboard_ref']['version'], model_version, '依据变化无需重建目标模型')
+        by_ref = {item['ref']: item for item in revised['capability_basis']}
+        self.assertTrue(by_ref[remote_ref]['basis_changed'])
+        self.assertIn('运行库', by_ref[remote_ref]['observation']['reason'])
+        self.assertEqual(by_ref[local_ref], basis[local_ref], '远程新缺口不能抹去本地成功条件')
+
+    def test_handoff_keeps_mechanism_when_history_is_accepted_or_instance_changes(self):
+        from test_normal_context import history
+
+        from spiritscout.blackboard.research import ensure_contract
+        from spiritscout.gateway.normal_context import project
+
         self.agent.ctx.gateway.config.lightweight_local = False
+        agent = CTFBaseAgent(self.agent.ctx, flag_manager=FlagManager(local_only=True))
+        self.task.target = 'https://origin.example/'
+        saved = {'messages': [{'role': 'system', 'content': 'stable'}, {'role': 'user', 'content': '旧现场'}]}
+        self.assertTrue(record_progress(self.bb, saved, {'text': '已观察到结构化写入', 'exploration': {
+            'intent': '写入边界', 'attempt': '比较结构化输入与标量', 'mechanism': {
+                'objective': '恢复目标数据', 'controlled_inputs': ['嵌套对象输入可达共享对象'],
+                'remaining_unknowns': ['目标数据的读取边界']}}},
+            actor=agent.agent_id, agent_type=agent.agent_type,
+            source={'task_id': self.task.task_id, 'route_id': 'r'})['ok'])
+        saved['conversation_identity'] = agent._conversation_identity(self.task)
+        saved['research_model_origin'] = {'target': 'https://local-lab.example/'}
+        self.agent.ctx.journal.checkpoint('ctf_conversation', 'one:r', 'turn_saved', saved)
+        for target, accepted in (('https://origin.example/', True), ('https://replacement.example/', False)):
+            with self.subTest(target=target):
+                task = self.task.model_copy(deep=True)
+                task.task_id = 'next'
+                task.target = target
+                task.payload['continue_from'] = {'task_id': 'one', 'route_id': 'r'}
+                state = {'messages': [{'role': 'system', 'content': 'stable'}, {'role': 'user', 'content': '当前目标'}]}
+                agent._inherit_conversation(task, self.route, state)
+                self.assertEqual(state['research_model_ref'], saved['research_model_ref'])
+                self.assertEqual(state['research_model_origin']['history_accepted'], accepted)
+                if not accepted:
+                    self.assertNotIn(saved['messages'][1], state['messages'])
+                ensure_contract(state, self.bb)
+                restored = json.loads(state['messages'][-1]['content'])
+                self.assertEqual(restored['research_model']['controlled_inputs'], ['嵌套对象输入可达共享对象'])
+                self.assertEqual(restored['origin']['current_target'], target)
+                self.assertEqual(restored['origin']['target'], 'https://local-lab.example/',
+                                 '再次接力不能把最初的本地依据改标为云端证据')
+                prefix = copy.deepcopy(state['messages'])
+                ensure_contract(state, self.bb)
+                self.assertEqual(state['messages'], prefix, '无变化不重写热缓存前缀')
+                state['messages'].extend(history()[2:])
+                original = copy.deepcopy(state['messages'])
+                view = project(state, [], 18000)
+                self.assertTrue(any(m.get('content') == prefix[-1]['content'] for m in view['messages']),
+                                '上下文压力不能挤掉当前机制与适用条件')
+                self.assertEqual(state['messages'], original)
+
+    def test_mechanism_updates_reuse_goal_and_restore_current_model_without_extra_actions(self):
+        from spiritscout.blackboard.research import ensure_contract
+        from spiritscout.ctf.light_exploration import record_progress, refresh_context
+
+        with tempfile.TemporaryDirectory() as folder:
+            bb = Blackboard(Path(folder) / 'model.db')
+            self.addCleanup(bb.close)
+            state = {'messages': [{'role': 'system', 'content': '已有缓存前缀'}]}
+            ensure_contract(state)
+            prefix = copy.deepcopy(state['messages'])
+            ensure_contract(state)
+            self.assertEqual(state['messages'], prefix)
+            source = {'task_id': 'neutral-job', 'route_id': 'r'}
+            value = {'text': '确认处理链', 'exploration': {'intent': '处理条件', 'attempt': '读取本地样本',
+                     'mechanism': {'objective': '还原归档结果', 'controlled_inputs': ['作业描述'],
+                                   'remaining_unknowns': ['转换规则']}}}
+            first = record_progress(bb, state, value, actor='fixture', agent_type=AgentType.CTF_MISC, source=source)
+            self.assertTrue(first['ok'], first)
+            key = state['research_model_ref']
+            version = bb.read_versioned(BlackboardLayer.TOPOLOGY, key)[1]
+            record_progress(bb, state, value, actor='fixture', agent_type=AgentType.CTF_MISC, source={**source, 'turn': 2})
+            self.assertEqual(bb.read_versioned(BlackboardLayer.TOPOLOGY, key)[1], version)
+            recovered = {}
+            value['exploration']['mechanism'] = {'remaining_unknowns': [], 'capability_refs': ['execution:local-sample']}
+            record_progress(bb, recovered, value, actor='fixture', agent_type=AgentType.CTF_MISC, source=source)
+            self.assertEqual(recovered['research_model_ref'], key)
+            refresh_context(bb, recovered)
+            self.assertEqual(recovered['light_exploration']['mechanism_ref']['record_id'], key)
+            ensure_contract(recovered, bb)
+            current = json.loads(recovered['messages'][-1]['content'])['research_model']
+            self.assertEqual(current['controlled_inputs'], ['作业描述'])
+            self.assertEqual(current['remaining_unknowns'], [])
+            unchanged = copy.deepcopy(recovered['messages'])
+            ensure_contract(recovered, bb)
+            self.assertEqual(recovered['messages'], unchanged)
+
+    async def test_cloud_inline_discovery_shares_action_round_without_reporting_tool_or_retry(self):
+        from spiritscout.agents.ring import RingLedger
+
+        self.agent.ctx.gateway.config.lightweight_local = False
+        self.agent.ctx.gateway.context_budget = lambda **kwargs: 100000
+        self.agent.ctx.ring = RingLedger()
         agent = CTFBaseAgent(self.agent.ctx, flag_manager=FlagManager(local_only=True))
         state = agent._inv_state(self.task, self.route)
         agent._seed_messages(self.task, self.route, self.plan, state)
@@ -60,6 +214,10 @@ class LightExplorationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['messages'][:len(original_messages)], original_messages)
         self.assertEqual([m['content'] for m in state['messages'] if m['role'] == 'assistant'][-2:], bodies)
         self.assertIn('response', state['discovery_reported_keys'])
+        shared = agent.ctx.ring.discoveries_for(self.task.task_id)
+        self.assertEqual(len(shared), 1)
+        self.assertEqual(shared[0]['basis'], discovery['basis'])
+        self.assertEqual(shared[0]['source'], 'agent_self_report')
         discoveries = [r for r in read_public_stages(self.root / 'audit.jsonl')['items'] if r['kind'] == 'discovery']
         self.assertEqual(len(discoveries), 1)
         self.assertEqual(discoveries[0]['exploration']['milestone']['title'], discovery['title'])
@@ -109,6 +267,7 @@ class LightExplorationTests(unittest.IsolatedAsyncioTestCase):
 
     async def _assert_normal_public_progress(self):
         self.agent.ctx.gateway.config.lightweight_local = False
+        self.agent.ctx.gateway.context_budget = lambda **kwargs: 100000
         agent = CTFBaseAgent(self.agent.ctx, flag_manager=FlagManager(local_only=True))
         state = agent._inv_state(self.task, self.route)
         agent._seed_messages(self.task, self.route, self.plan, state)
@@ -189,6 +348,7 @@ class LightExplorationTests(unittest.IsolatedAsyncioTestCase):
             '继续核对已有输出，不产生新发现。',
             {'progress': '带参数的对照发现了新的输出分支。', 'exploration': {
                 'intent': '确认输入条件', 'attempt': '带参数对照', 'from': '空输入对照',
+                'criteria': {'conditions': '当前样本参数已确认', 'validity': 'unknown', 'outcome': 'inconclusive'},
                 'reason': '空输入路径已排除', 'state': 'running', 'milestone': {
                     'kind': 'discovery', 'title': '参数触发不同输出', 'basis': '公开观察显示返回分支改变，尚待验证',
                     'next': '核对边界输入', 'evidence_refs': ['fixture-output.log']}}}]
@@ -228,6 +388,8 @@ class LightExplorationTests(unittest.IsolatedAsyncioTestCase):
         next_view = self.agent._light_model_messages(self.task, self.route, restored)
         self.assertIn('参数触发不同输出', str(next_view))
         self.assertIn('原始程序拒绝空输入', str(next_view))
+        self.assertIn('当前样本参数已确认', str(next_view))
+        self.assertEqual(restored['light_exploration']['nodes'][-1]['criteria']['outcome'], 'inconclusive')
         # 检查点丢失也复用同一黑板节点，不按每条公开事件增加节点。
         result = record_progress(self.bb, {}, {'text': '同一方法仍在验证', 'exploration': statements[2]['exploration']},
             actor=self.agent.agent_id, agent_type=self.agent.agent_type,

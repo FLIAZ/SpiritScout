@@ -47,7 +47,7 @@ class LightToolRecoveryTests(unittest.IsolatedAsyncioTestCase):
         return result
 
     async def test_full_log_search_and_cursor_reach_middle_missing_from_message_preview(self):
-        result = await self.call('python', {'code': "import sys\nprint('A'*6000 + 'HIDDEN-MIDDLE-原文\\nPROOF' + 'Z'*6000)", 'action': 'analysis'})
+        result = await self.call('python', {'code': "import sys\nprint('A'*24000 + 'HIDDEN-MIDDLE-原文\\nPROOF' + 'Z'*24000)", 'action': 'analysis'})
         self.assertTrue(result.ok, result.text)
         self.assertNotIn('HIDDEN-MIDDLE', result.text)
         self.assertEqual(result.metadata['output_read_call']['arguments'], {
@@ -61,7 +61,7 @@ class LightToolRecoveryTests(unittest.IsolatedAsyncioTestCase):
         found = json.loads(outcome.text)
         self.assertTrue(found['found'], found)
         self.assertIn('HIDDEN-MIDDLE-原文', found['text'])
-        self.assertEqual(found['match_offset'], 6000)
+        self.assertEqual(found['match_offset'], 24000)
         self.assertTrue(found['source_complete'])
         self.assertEqual(found['source_invocation_id'], result.metadata['invocation_id'])
         self.assertEqual(found['evidence_source'], {'message_index': len(self.state['messages']) - 1})
@@ -88,13 +88,24 @@ class LightToolRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(''.join(chunks), Path(result.metadata['output_file']).read_text())
         self.assertFalse(working_snapshot(self.state)['history_reads'][-1]['has_more'])
 
+    async def test_escaped_page_is_not_cut_again_by_sandbox_output_limit(self):
+        result = await self.call('python', {'code': "print(chr(1)*4100, end='')", 'action': 'analysis'})
+        self.assertTrue(result.ok, result.text)
+        page = json.loads((await self.call('history_read', {
+            'view': 'output', 'message_index': 1, 'length': 4000})).text)
+        self.assertTrue(page['ok'], page)
+        self.assertEqual(page['text'], chr(1) * 4000)
+        self.assertEqual(page['next_offset'], 4000)
+        self.assertTrue(page['has_more'])
+        self.assertTrue(page['source_complete'])
+
     async def test_changed_missing_rotated_and_linked_logs_are_not_claimed_complete(self):
         result = await self.call('python', {'code': "print('中文'*4000)", 'action': 'analysis'})
         log = Path(result.metadata['output_file'])
         original = log.read_bytes()
         first = json.loads((await self.call('history_read', {'view': 'output', 'message_index': 1, 'length': 4000})).text)
         self.assertTrue(first['ok'], first)
-        self.assertLess(len(first['text']), 4000)  # UTF-8/JSON budget must still return an intact page.
+        self.assertEqual(len(first['text']), 4000, '页长按原文字符，不因 Unicode 转义而隐式缩水')
         log.write_text('changed')
         stale = json.loads((await self.call(**first['next_call'])).text)
         self.assertFalse(stale['ok'])

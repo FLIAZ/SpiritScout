@@ -274,3 +274,168 @@ print("isolated-proxy-ok")
             self.assertNotIn('dialer-proxy', config['proxies'][0])
             self.assertIn('updated-fixture', upstream(node))
             self.assertIn('secret-fixture', upstream(store.setting('session_egress', 'child')['data']['nodes'][0]))
+
+    async def test_reference_execution_requires_fresh_selected_node_and_preserves_exit(self):
+        from contextlib import asynccontextmanager
+
+        from spiritscout.tools.registry import ToolRegistry
+        from spiritscout.tools.sandbox import reference_environment
+        from spiritscout.tools.spec import ToolResult
+        from spiritscout.traffic.reference import EXEC_NAME, ReferenceProxies
+
+        with tempfile.TemporaryDirectory() as root:
+            store = ResourceStore(Path(root) / 'resources')
+            view = ProxyPool(store).import_content(
+                'proxies:\n- {name: reference, type: http, server: proxy.example, port: 8080, password: private-secret}', 0)
+            key = view['nodes'][0]['id']
+            workspace = Path(root) / 'session'
+            workspace.mkdir()
+            original = {'id': 'fixed', 'exit_ip': '8.8.8.8'}
+            (workspace / 'meta.json').write_text(json.dumps({'request': {'proxy_binding': original}}))
+            runtime = ReferenceProxies()
+            with patch.object(runtime, '_test', new=AsyncMock(return_value={
+                    'node_id': key, 'name': 'reference', 'type': 'http', 'status': 'available', 'latency_ms': 1})):
+                probe = await runtime.probe(url='http://reference.invalid/', resources=store)
+            args = {'probe_id': probe.parsed['probe_id'], 'node_id': key, 'code': 'exit 7', 'action': 'analysis'}
+            captured = {}
+            @asynccontextmanager
+            async def proxy(_):
+                yield 'http://local:runtime-token@127.0.0.1:12345'
+            async def execute(**kwargs):
+                captured.update(kwargs)
+                captured['environment'] = reference_environment.get()
+                return ToolResult(tool='sandbox_exec', ok=True, returncode=7, stderr='download failed')
+            from spiritscout.traffic.reference import SPECS
+            registry = ToolRegistry(SimpleNamespace(), max_retries=3)
+            registry.register_builtin(EXEC_NAME, runtime.execute, SPECS[EXEC_NAME])
+            with patch('spiritscout.traffic.reference.node_proxy', proxy), \
+                 patch('spiritscout.traffic.reference.sandbox_exec', side_effect=execute) as run:
+                missing = await registry.call(EXEC_NAME, {k: v for k, v in args.items() if k != 'action'}, resources=store)
+                self.assertFalse(missing.ok)
+                run.assert_not_called()
+                result = await registry.call(EXEC_NAME, args, resources=store, workspace_root=str(workspace))
+                self.assertFalse(result.ok)
+                self.assertEqual(result.returncode, 7)
+                self.assertIn('download failed', result.stdout)
+                self.assertEqual(run.call_count, 1, '资料命令失败不得自动重放')
+                environment = captured['environment']
+                self.assertIsNone(reference_environment.get())
+                self.assertFalse(Path(environment['SPIRITSCOUT_EGRESS_SOCKET']).exists())
+                self.assertNotIn('private-secret', json.dumps(environment))
+                self.assertNotIn('SSL_CERT_FILE', environment)
+                from spiritscout.traffic.proxy import EgressUnavailable
+                with self.assertRaises(EgressUnavailable) as raised:
+                    await tool_environment(workspace)
+                self.assertIn('未回退直连', str(raised.exception))
+                self.assertEqual(json.loads((workspace / 'meta.json').read_text())['request']['proxy_binding'], original)
+                ProxyPool(store).import_content(
+                    'proxies:\n- {name: reference, type: http, server: proxy.example, port: 8080, password: changed-secret}', view['version'])
+                stale = await registry.call(EXEC_NAME, args, resources=store)
+                self.assertFalse(stale.ok)
+                self.assertIn('配置已变化', stale.stdout, '错误原因必须回到模型可见输出')
+                self.assertEqual(run.call_count, 1, '配置变化不得使用过期探测证明')
+                runtime.probes[args['probe_id']]['expires'] = 0
+                self.assertFalse((await registry.call(EXEC_NAME, args, resources=store)).ok)
+                self.assertEqual(run.call_count, 1)
+
+    async def test_reference_execution_cancellation_closes_bridge_and_runtime(self):
+        from contextlib import asynccontextmanager
+
+        from spiritscout.tools.sandbox import reference_environment
+        from spiritscout.traffic.reference import ReferenceProxies
+
+        entered, cleaned, sockets = asyncio.Event(), asyncio.Event(), []
+        with tempfile.TemporaryDirectory() as root:
+            store = ResourceStore(root)
+            view = ProxyPool(store).import_content('proxies:\n- {name: fixture, type: http, server: proxy.example, port: 8080}', 0)
+            key = view['nodes'][0]['id']
+            runtime = ReferenceProxies()
+            with patch.object(runtime, '_test', new=AsyncMock(return_value={
+                    'node_id': key, 'status': 'available', 'latency_ms': 1})):
+                probe = await runtime.probe(url='http://reference.invalid/', resources=store)
+            @asynccontextmanager
+            async def proxy(_):
+                try:
+                    yield 'http://127.0.0.1:12345'
+                finally:
+                    cleaned.set()
+            async def execute(**kwargs):
+                sockets.append(reference_environment.get()['SPIRITSCOUT_EGRESS_SOCKET'])
+                entered.set()
+                await asyncio.Event().wait()
+            with patch('spiritscout.traffic.reference.node_proxy', proxy), \
+                 patch('spiritscout.traffic.reference.sandbox_exec', side_effect=execute):
+                task = asyncio.create_task(runtime.execute(probe.parsed['probe_id'], key, 'read', 'analysis', resources=store))
+                await asyncio.wait_for(entered.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(cleaned.is_set())
+            self.assertTrue(all(not Path(path).exists() for path in sockets))
+
+    async def test_real_reference_proxy_clones_git_in_sandbox_without_changing_exit(self):
+        import subprocess
+        from urllib.parse import urlsplit
+
+        from spiritscout.tools.sandbox import sandbox_available
+        from spiritscout.traffic.mihomo import executable
+        from spiritscout.traffic.reference import ReferenceProxies
+
+        if not executable() or not sandbox_available() or not shutil.which('git'):
+            self.skipTest('需要已有 Mihomo、bubblewrap 和 git')
+        requested = []
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            repo = root / 'repo.git'
+            source = root / 'source'
+            source.mkdir()
+            def git(*args):
+                subprocess.run(['git', *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            git('init', str(source))
+            (source / 'README').write_text('reference-proxy-fixture\n')
+            git('-C', str(source), 'add', 'README')
+            git('-C', str(source), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture')
+            git('clone', '--bare', str(source), str(repo))
+            git('-C', str(repo), 'update-server-info')
+            async def serve(reader, writer):
+                try:
+                    request = await reader.readuntil(b'\r\n\r\n')
+                    if request.startswith(b'CONNECT '):
+                        writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+                        await writer.drain()
+                        request = await reader.readuntil(b'\r\n\r\n')
+                    target = request.split(b' ', 2)[1].decode()
+                    host = next(line.split(b':', 1)[1].strip().decode() for line in request.split(b'\r\n')
+                                if line.lower().startswith(b'host:'))
+                    requested.append('http://' + host + target if target.startswith('/') else target)
+                    path = urlsplit(requested[-1]).path
+                    file = (root / path.lstrip('/')).resolve()
+                    exists = file.is_relative_to(repo) and file.is_file()
+                    body = file.read_bytes() if exists else b''
+                    status = 200 if exists else 404
+                    writer.write(f'HTTP/1.1 {status} Fixture\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            async with await asyncio.start_server(serve, '127.0.0.1', 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                store = ResourceStore(root / 'resources')
+                view = ProxyPool(store).import_content(
+                    f'proxies:\n- {{name: fixture, type: http, server: 127.0.0.1, port: {port}}}', 0)
+                workspace = root / 'session'
+                workspace.mkdir()
+                (workspace / 'meta.json').write_text(json.dumps({'request': {'proxy_binding': {'id': 'fixed'}}}))
+                runtime = ReferenceProxies()
+                probe = await runtime.probe(url='http://127.0.0.2/repo.git/info/refs', resources=store, timeout=5)
+                self.assertTrue(probe.ok, probe.stdout)
+                self.assertEqual(probe.parsed['available'], 1)
+                result = await runtime.execute(probe.parsed['probe_id'], view['nodes'][0]['id'],
+                    'git clone http://127.0.0.2/repo.git checkout && cat checkout/README',
+                    'analysis', resources=store, workspace_root=str(workspace), timeout=30)
+                self.assertTrue(result.ok, result.stdout + result.error)
+                self.assertIn('reference-proxy-fixture', result.stdout)
+                self.assertGreater(len(requested), 2, '真实 git 应请求仓库元数据和对象')
+                self.assertTrue(all(url.startswith('http://127.0.0.2/') for url in requested))
+                self.assertEqual((await runtime.probe(probe_id=probe.parsed['probe_id'], resources=store)).parsed['available'], 1)
+                self.assertEqual(json.loads((workspace / 'meta.json').read_text())['request']['proxy_binding'], {'id': 'fixed'})

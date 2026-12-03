@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from spiritscout.core.models import AgentType, BlackboardLayer
@@ -57,7 +58,21 @@ def invocation_source(conn: sqlite3.Connection, ref: str) -> dict[str, Any] | No
             'execution_status': data['execution_status'], 'reused_via': reused_from}
 
 
-def resolve_source(conn: sqlite3.Connection, ref: str) -> dict[str, Any]:
+def resolve_source(conn: sqlite3.Connection, ref: str, *, workspace: Path | None = None) -> dict[str, Any]:
+    if ref.startswith('traffic:'):
+        from spiritscout.traffic.recorder import evidence_source
+
+        key = ref[8:]
+        valid = len(key) <= 19 and key.isascii() and key.isdigit() and 0 < int(key) <= 2**63 - 1
+        row = evidence_source(workspace, int(key)) if workspace is not None and valid else None
+        if row is None:
+            return {'ref': ref, 'kind': 'traffic', 'resolved': False}
+        return {'ref': ref, 'kind': 'traffic', 'resolved': True,
+                'identity_id': row.get('identity_id', ''),
+                'invocation_id': row.get('invocation_id', ''),
+                'method': row.get('method', ''), 'status': row.get('status'),
+                'response_complete': bool(row.get('response_complete')),
+                'execution_status': 'failed' if row.get('error') else 'succeeded'}
     execution = invocation_source(conn, ref)
     if execution:
         return execution

@@ -156,9 +156,10 @@ class SessionModelApiTests(unittest.TestCase):
 
 
 class NotificationTests(unittest.TestCase):
-    def test_only_accepted_and_valid_persisted_completion_notify(self):
+    def test_competition_accepted_and_valid_persisted_completion_notify(self):
         with tempfile.TemporaryDirectory() as tmp:
             item = session(Path(tmp))
+            item.mode = "competition"
             flags = [{"flag_id": "a", "challenge_id": "one", "accepted": True, "value": "private-answer"},
                      {"flag_id": "b", "challenge_id": "two", "accepted": None}]
             item.flags_path.write_text(json.dumps(flags))
@@ -175,6 +176,47 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual(reader.read([item])["total"], 1)
             item.flags_path.write_text("broken")
             self.assertEqual(reader.read([item])["total"], 0)
+
+    def test_single_flag_notifies_before_review_and_keeps_identity_after_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            item = session(Path(tmp))
+            item.status, item.summary = "running", {}
+            reader = NotificationReader()
+            self.assertEqual(reader.read([item])["total"], 0)
+            flags = [{"flag_id": "a", "value": "private-answer", "accepted": None}]
+            item.flags_path.write_text(json.dumps(flags))
+            first = reader.read([item])
+            self.assertEqual(first["items"][0]["type"], "flag_found")
+            self.assertNotIn("private-answer", json.dumps(first))
+            flags[0].update(accepted=True, answer_review={"validation": "reviewed"})
+            item.flags_path.write_text(json.dumps(flags))
+            item.flags_path.with_suffix(".completion.json").write_text(json.dumps({
+                "one": {"completed": True, "answer_ids": ["a"], "reason": "done"}}))
+            later = reader.read([item, item])
+            self.assertEqual(later["total"], 1)
+            self.assertEqual(later["items"][0]["id"], first["items"][0]["id"])
+
+    def test_src_notifies_on_confirmed_record_without_report_or_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            item = session(Path(tmp))
+            item.mode, item.status = "src", "running"
+            bb = Blackboard(item.bb_path)
+            reader = NotificationReader()
+            try:
+                data = {"vuln_id": "v-one", "title": "fixture vulnerability", "status": "candidate"}
+                bb.write(BlackboardLayer.VULN, "v-one", data)
+                self.assertEqual(reader.read([item])["total"], 0)
+                data["status"] = "accepted"
+                bb.write(BlackboardLayer.VULN, "v-one", data)
+                first = reader.read([item])
+                self.assertEqual(first["items"][0]["type"], "vulnerability_confirmed")
+                data["title"] = "updated evidence"
+                bb.write(BlackboardLayer.VULN, "v-one", data)
+                self.assertEqual(reader.read([item])["items"][0]["id"], first["items"][0]["id"])
+                bb.write(BlackboardLayer.VULN, "v-two", {**data, "vuln_id": "v-two"})
+                self.assertEqual(reader.read([item])["total"], 2)
+            finally:
+                bb.close()
 
     def test_stable_question_ids_and_bounded_response(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -299,18 +341,25 @@ class MergeTests(unittest.TestCase):
 
 class DistillFeedbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_empty_and_unparsed_are_distinct(self):
+        from test_experience import distilled_item
+
         with tempfile.TemporaryDirectory() as tmp:
             store = ExperienceStore(Path(tmp) / "experience.db")
             self.addCleanup(store.close)
-            store.add("fixture observation")
-            for output, expected in (({"insights": [{"insight": "fixture observation"}]}, "duplicate"),
+            item = distilled_item("账号响应差异须在同条件下对照验证")
+            store.add(item["insight"], context=item["context"])
+            digest = {"evidence_catalog": [{"ref": item["source_refs"][0], "summary": item["source_quotes"][0],
+                                           "evidence_state": "supported"}]}
+            for output, expected in (({"insights": [item]}, "duplicate"),
                                      ({"insights": []}, "empty"), ({"other": True}, "unparsed")):
                 response = SimpleNamespace(content=json.dumps(output))
                 with patch("spiritscout.gateway.gateway.chat_decision", AsyncMock(return_value=response)):
-                    result = await _distill_experience(object(), store, {"outcome": "completed"}, timeout_seconds=1)
+                    result = await _distill_experience(object(), store, digest, timeout_seconds=1, source_session="sess-fixture")
                 self.assertEqual(result["result"], expected)
 
     async def test_manual_queue_reuses_evidence_and_shared_library(self):
+        from test_experience import distilled_item, supported_observation
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg, entries = fixture(root)
@@ -318,9 +367,9 @@ class DistillFeedbackTests(unittest.IsolatedAsyncioTestCase):
             item = session(root)
             manager._sessions[item.session_id] = item
             bb = Blackboard(item.bb_path)
-            bb.write(BlackboardLayer.TOPOLOGY, "fixture", {"kind": "finding", "type": "fact", "text": "fixture observation", "evidence_state": "observed"})
+            supported_observation(bb)
             bb.close()
-            response = SimpleNamespace(content=json.dumps({"insights": [{"insight": "fixture observation", "source_refs": ["topology:fixture@1"]}]}))
+            response = SimpleNamespace(content=json.dumps({"insights": [distilled_item("账号响应差异须在同条件下对照验证")]}))
             with patch("spiritscout.gateway.gateway.chat_decision", AsyncMock(return_value=response)) as call:
                 queued = await request_distill(cfg, manager, item)
                 self.assertEqual(queued["result"], "queued")

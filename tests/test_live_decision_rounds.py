@@ -13,6 +13,19 @@ from spiritscout.web.sessions import Session
 
 
 class LiveDecisionRoundsTests(unittest.TestCase):
+    def test_continuous_investigation_projects_live_state_without_advancing_legacy_round(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = Session(session_id='continuous', mode='ctf', target='fixture',
+                              workspace=Path(directory), status='running')
+            with closing(Blackboard(session.bb_path)) as bb:
+                bb.write(BlackboardLayer.TASK_STATE, 'dag-snapshot', {
+                    'dag_snapshot': [], 'execution_style': 'continuous', 'round': 31,
+                    'investigation': {'status': 'waiting', 'updates': 7, 'active_tasks': 0}})
+            state = _read_state(session)
+            self.assertEqual(state['execution_style'], 'continuous')
+            self.assertEqual(state['investigation']['status'], 'waiting')
+            self.assertEqual(state['decision_rounds'], 0, '调查调整不再推进轮次')
+
     def test_running_parallel_round_is_visible_and_matches_terminal_summary(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -37,10 +37,17 @@ def refresh_context(bb: Any, state: dict[str, Any]) -> None:
                  'reason': str(data.get('reason') or '')[:400], 'parent_refs': data.get('parent_refs', [])[:4]}
         if key == state.get('light_active_attempt') and data.get('public_milestone'):
             value['milestone'] = data['public_milestone']
+        if key == state.get('light_active_attempt') and data.get('criteria'):
+            value['criteria'] = data['criteria']
         rows.append(value)
     state['light_exploration'] = {'active_attempt': state.get('light_active_attempt', ''),
         'nodes': rows, 'partial': True, 'known_nodes': len(refs),
         'notice': '其他分支与完整原因可用 graph_read/blackboard_read 查询。'}
+    if state.get('research_model_ref'):
+        model = bb.read_versioned(BlackboardLayer.TOPOLOGY, state['research_model_ref'])
+        if model:
+            state['light_exploration']['mechanism_ref'] = {
+                'layer': 'topology', 'record_id': state['research_model_ref'], 'version': model[1]}
 
 
 def record_progress(bb: Any, state: dict[str, Any], detail: dict[str, Any], *, actor: str,
@@ -64,6 +71,10 @@ def record_progress(bb: Any, state: dict[str, Any], detail: dict[str, Any], *, a
         args = {'node_type': kind, 'text': text,
                 'state': status or old.get('state') or ('open' if kind == 'hypothesis' else 'running'),
                 'reason': reason if reason is not None else old.get('reason', ''), 'parent_refs': parents}
+        if kind == 'attempt':
+            for field in ('criteria', 'evidence_refs'):
+                if field in semantic:
+                    args[field] = semantic[field]
         if matches:
             args.update(record_id=matches[0]['record_id'], version=matches[0]['version'])
             args['parent_refs'] = list(dict.fromkeys(matches[0]['data'].get('parent_refs', []) + parents))
@@ -73,7 +84,29 @@ def record_progress(bb: Any, state: dict[str, Any], detail: dict[str, Any], *, a
             remember_ref(state, result['blackboard_ref'])
         return result
 
-    intent = write('hypothesis', semantic['intent'], None, [])
+    goal_refs = ['topology:' + state['research_model_ref']] if state.get('research_model_ref') else []
+    if 'mechanism' in semantic:
+        models = [row for row in scoped if row['data'].get('research_model') == 'v1']
+        key = state.get('research_model_ref')
+        if not key and len(models) > 1:
+            return {'ok': False, 'error': '当前路线有多个目标模型，请用 exploration_write 按引用更新'}
+        key = key or (models[0]['record_id'] if models else None)
+        prior = bb.read_versioned(BlackboardLayer.TOPOLOGY, key) if key else None
+        model = semantic['mechanism']
+        args = {'node_type': 'goal', 'text': model.get('objective') or (prior[0]['text'] if prior else semantic['intent']),
+                'state': prior[0]['state'] if prior else 'running', 'mechanism': model}
+        if prior:
+            args.update(record_id=key, version=prior[1])
+        if prior and {**prior[0].get('mechanism', {}), **model} == prior[0].get('mechanism') and args['text'] == prior[0]['text']:
+            result = {'ok': True, 'blackboard_ref': {'layer': 'topology', 'record_id': key, 'version': prior[1]}}
+        else:
+            result = execute(bb, 'exploration_write', args, actor=actor, agent_type=agent_type, source=source)
+        if not result['ok']:
+            return result
+        key = state['research_model_ref'] = result['blackboard_ref']['record_id']
+        remember_ref(state, result['blackboard_ref'])
+        goal_refs = ['topology:' + key]
+    intent = write('hypothesis', semantic['intent'], None, goal_refs)
     if not intent['ok']:
         return intent
     parents = ['topology:' + intent['blackboard_ref']['record_id']]

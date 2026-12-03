@@ -1011,6 +1011,32 @@ dialog.panel { width: min(880px, 94vw); padding: 0; overflow: hidden; max-height
   border-color: var(--accent); color: var(--accent-ink); background: var(--accent-soft);
 }
 
+.research-plan { margin: 3px 0 10px; padding: 0 12px; color: var(--ink); background: var(--surface-2); border-radius: var(--radius); }
+.research-plan > summary { display: flex; align-items: center; gap: 16px; padding: 10px 0; cursor: pointer; }
+.research-plan > summary strong { font-size: 13px; }
+.research-plan > summary::before { content: '›'; color: var(--ink-2); }
+.research-plan[open] > summary::before { transform: rotate(90deg); }
+.research-plan > summary span { margin-left: auto; color: var(--ink-2); font-size: 12px; }
+.research-plan > summary strong, .research-plan [data-plan-count] { flex: none; }
+.research-plan > summary [data-plan-current] { min-width: 0; margin-left: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.research-plan > ol { list-style: none; margin: 0; padding: 0 0 8px; max-height: min(36vh, 340px); overflow: auto; scrollbar-gutter: stable; }
+.research-plan li { padding: 2px 0; }
+.research-plan li summary { display: flex; align-items: baseline; gap: 9px; padding: 6px 2px; cursor: pointer; }
+.research-plan li strong { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.research-plan li small { margin-left: auto; flex: none; color: var(--ink-2); font-size: 11px; }
+.research-plan li [data-plan-symbol] { flex: 0 0 16px; color: var(--ink-2); }
+.research-plan [data-status="running"] [data-plan-symbol] { color: var(--accent-ink); }
+.research-plan [data-status="done"] [data-plan-symbol] { color: var(--ok); }
+.research-plan [data-status="blocked"] [data-plan-symbol], .research-plan [data-status="needs_review"] [data-plan-symbol] { color: var(--warn); }
+.research-plan [data-status="withdrawn"] strong { color: var(--ink-2); }
+.research-plan-detail { padding: 2px 8px 8px 27px; font-size: 12px; line-height: 1.65; }
+.research-plan-detail b { color: var(--ink-2); font-weight: 500; }
+.research-plan-detail p { margin: 2px 0 7px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.research-plan [data-plan-stage] { margin: 0 0 8px 14px; color: var(--ink-2); font-size: 12px; }
+.research-plan [data-plan-archives] { max-height: 32vh; overflow: auto; }
+.research-plan [data-plan-archives] pre { padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; }
+.research-plan-warning { color: var(--warn); }
+.research-plan summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 /* 子 Agent 工作台：角色频道保持位置，输出按真实事件实时汇入。 */
 #tab-chat > .trace-wrap { display: flex; flex-direction: column; }
 #tab-chat .trace { height: auto; flex: 1; min-height: 0; }
@@ -1546,6 +1572,13 @@ main:has(> #view-session:not([hidden])) { min-height: 0; height: 100%; padding: 
 .task-narrative-turn > :first-child { margin-top: 0; }
 .task-narrative-turn > :last-child { margin-bottom: 0; }
 .task-repetition { margin: 6px 0 10px; color: var(--ink-2); font-size: 12px; line-height: 1.6; }
+.task-waits { margin: 6px 0 8px; display: grid; gap: 4px; }
+.task-waits[hidden] { display: none; }
+.task-wait-state { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  color: var(--ink-3); font-size: 11.5px; line-height: 1.65; }
+.task-wait-state time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.task-wait-state[data-status="waiting"] { color: var(--ink-2); }
+.task-wait-state code { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Agent 正文的重点比普通叙述更清晰；不改变工具日志和导航文字。 */
 :is(.task-stage-summary, .tl-conv .btxt, .aw-columns > section:first-child .aw-markdown) :is(b, strong) {
   color: var(--ink); font-weight: 700;

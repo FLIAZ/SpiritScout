@@ -57,6 +57,15 @@ class SandboxOutputEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first.metadata['observation']['digest'], second.metadata['observation']['digest'])
         self.assertNotIn('与此前', second.text)
 
+    async def test_medium_stdout_and_stderr_reach_agent_without_secondary_cut(self):
+        stdout = 'A' * 6000 + 'MIDDLE-STDOUT' + 'Z' * 6000
+        stderr = 'E' * 2000 + 'MIDDLE-STDERR' + 'R' * 2000
+        result = await self.run_code(f'import sys; sys.stdout.write({stdout!r}); sys.stderr.write({stderr!r})')
+        self.assertTrue(result.ok, result.text)
+        self.assertIn(stdout, result.text)
+        self.assertIn(stderr, result.text)
+        self.assertFalse(result.metadata['observation']['partial'])
+
     async def test_capture_proves_exact_bytes_and_distinguishes_valid_replacement_character(self):
         for content, lossy in ((b'\x00\xff\xfe', True), ('中文\ufffd'.encode(), False)):
             result = await sandbox_exec(f'import sys; sys.stdout.buffer.write({content!r})', language='python',
@@ -83,7 +92,7 @@ class SandboxOutputEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('missing fixture operation', self.state['observations'][-1]['result'])
 
     async def test_partial_or_lossy_display_is_not_complete_validation_evidence(self):
-        for code, partial in (("print('V'*4000)", True), ("print('verified')", False),
+        for code, partial in (("print('V'*24000)", True), ("print('verified')", False),
                               ('import sys; sys.stdout.buffer.write(bytes([255]))', True)):
             result = await self.run_code(code)
             self.assertTrue(result.ok)

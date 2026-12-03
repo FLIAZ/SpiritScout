@@ -933,8 +933,14 @@ class ResourceConversationTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertIsNone(infra.blackboard.read(
                             BlackboardLayer.TOPOLOGY, "historical-assets"))
+                        from spiritscout.gateway.world_state import (
+                            record_user_statement,
+                        )
+
+                        record_user_statement(infra.blackboard, {'statement_id': 'history-request', 'text': '核对 sess-1 的原始资产观察'})
+                        sources = [{'source_session_id': 'sess-1', 'statement_ref': 'history-request', 'purpose': '核对历史资产'}]
                         history = await infra.tools.call(
-                            "history_lookup", {"kind": "assets", "host": "example.test"},
+                            "history_lookup", {"kind": "assets", "host": "example.test", 'history_sources': sources},
                             **infra.builtin_ctx,
                         )
                         self.assertTrue(history.ok, history.error)
@@ -943,17 +949,17 @@ class ResourceConversationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse(items[0]["verified_current_session"])
                         result = await infra.tools.call(
                             "asset_memory_lookup",
-                            {"host": "example.test"},
+                            {"host": "example.test", "history_sources": sources},
                             **infra.builtin_ctx,
                         )
                         self.assertTrue(result.ok, result.error)
                         self.assertEqual(
-                            json.loads(result.stdout)["items"][0]["data"]["fingerprint"]["server"],
-                            "new",
+                            json.loads(result.stdout)["items"][0]["source"].split(":", 1)[0],
+                            "sess-1",
                         )
                         denied = await infra.tools.call(
                             "asset_memory_lookup",
-                            {"host": "blocked.example.test"},
+                            {"host": "blocked.example.test", "history_sources": sources},
                             **infra.builtin_ctx,
                         )
                         self.assertTrue(denied.ok, denied.error)

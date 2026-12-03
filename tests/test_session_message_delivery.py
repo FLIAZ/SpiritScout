@@ -629,3 +629,21 @@ class InstructionAndAnswerRecoveryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReplyStreamTests(unittest.TestCase):
+    def test_partial_reply_and_instruction_are_visible_before_completion(self):
+        from spiritscout.gateway.reply_stream import ReplyStream, preview_fields
+
+        audit = SimpleNamespace(log=Mock())
+        stream = ReplyStream(audit, 'master')
+        stream('text', '{"reply":"先核对')
+        self.assertEqual(audit.log.call_args.args[2]['fields']['reply'], '先核对')
+        stream('text', '。","steering":[{"agent":"recon","hint":"读取\\n')
+        fields = audit.log.call_args.args[2]['fields']
+        self.assertEqual(fields['steering/0/agent'], 'recon')
+        self.assertEqual(fields['steering/0/hint'], '读取\n')
+        self.assertNotIn('scan_control', fields)
+        stream('reset', '')
+        self.assertEqual(audit.log.call_args.args[2]['status'], 'reset')
+        self.assertEqual(preview_fields('{"reply":"\\u4f60\\u597'), {'reply': '你'})

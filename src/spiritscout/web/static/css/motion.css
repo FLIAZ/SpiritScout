@@ -170,12 +170,13 @@ main > section:not(#view-home, #view-session, [hidden]) > :is(.projects-grid, .r
 
 /* auto → auto 不产生动画，已展开的详情刷新正文时不会再次播放或测量高度。 */
 @supports (interpolate-size: allow-keywords) and (interactivity: inert) {
-  details:not(.inline-help, .session-more)::details-content {
+  /* 计划外壳即时展开，条目详情沿统一节奏过渡，避免两层尺寸同时插值。 */
+  details:not(.inline-help, .session-more, .research-plan)::details-content {
     interpolate-size: allow-keywords; block-size: 0; opacity: 0; overflow: clip; interactivity: inert;
     transition: block-size var(--motion-base) var(--motion-ease), opacity var(--motion-base),
       content-visibility var(--motion-base) allow-discrete;
   }
-  details[open]:not(.inline-help, .session-more)::details-content {
+  details[open]:not(.inline-help, .session-more, .research-plan)::details-content {
     block-size: auto; opacity: 1; interactivity: auto; overflow: visible;
     /* 展开结束后放开裁剪，避免把内部选择器和悬浮菜单裁掉；收起仍立即裁剪。 */
     transition: block-size var(--motion-base) var(--motion-ease), opacity var(--motion-base),

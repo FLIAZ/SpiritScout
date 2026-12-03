@@ -1,12 +1,18 @@
 """覆盖投影不推断身份、不把尝试或陈旧引用升级为已验证。"""
 from __future__ import annotations
 
+import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
+
 from spiritscout.blackboard import Blackboard
+from spiritscout.blackboard.coverage import snapshot
 from spiritscout.blackboard.exploration import execute
 from spiritscout.core.models import AgentType, BlackboardLayer
 from spiritscout.web.coverage import read_coverage, read_evidence
@@ -26,6 +32,105 @@ class CoverageTests(unittest.TestCase):
         return execute(self.bb, 'exploration_write', {'node_type': 'attempt', 'text': '比较订单权限',
             'state': 'supported', 'identity': 'member-a', 'test_type': '对象级权限',
             'asset_refs': ['asset:orders'], **changes}, actor='tester')
+
+    def endpoint(self):
+        self.bb.write(BlackboardLayer.ASSET, 'orders', {
+            'asset_type': 'endpoint', 'value': 'https://example.com/api/orders',
+            'attrs': {'method': 'GET', 'source': 'js_static'}}, updated_by='js-reverse')
+
+    def traffic(self, *, identity='member-a', complete=True):
+        from spiritscout.tools.invocation import ExecutionScope, current_execution_scope
+        from spiritscout.traffic.recorder import record_http, summary
+
+        request = httpx.Request('GET', 'https://example.com/api/orders')
+        response = httpx.Response(200, request=request, json={'id': 1})
+        token = current_execution_scope.set(ExecutionScope(identity_id=identity, task_id='test-orders'))
+        try:
+            asyncio.run(record_http(str(self.root), request, response, started=time.perf_counter(),
+                                    content=response.content, complete=complete))
+        finally:
+            current_execution_scope.reset(token)
+        return f"traffic:{summary(self.root)['total']}"
+
+    def test_api_discovery_and_hypothesis_do_not_count_as_attempts(self):
+        from spiritscout.agents.master.agent import MasterAgent
+        from spiritscout.core.models import RunMode
+
+        self.endpoint()
+        self.explore(node_type='hypothesis')
+        summary = snapshot(self.bb)
+        self.assertEqual(summary['counts']['endpoints'], 1)
+        self.assertEqual(summary['counts']['attempts'], 0)
+        self.assertEqual(summary['counts']['without_attempts'], 1)
+        self.assertEqual(summary, read_coverage(self.root)['api_coverage'])
+        master = object.__new__(MasterAgent)
+        master.ctx = SimpleNamespace(policy=SimpleNamespace(mode=RunMode.SRC), blackboard=self.bb)
+        self.assertEqual(master._world_state()['api_coverage'], summary)
+        master.ctx.policy.mode = RunMode.CTF
+        self.assertNotIn('api_coverage', master._world_state())
+
+    def test_api_coverage_requires_validity_complete_evidence_and_matching_identity(self):
+        self.endpoint()
+        evidence = self.traffic()
+        self.explore(evidence_refs=[evidence], criteria={'validity': 'valid', 'outcome': 'supporting'})
+        valid = snapshot(self.bb)
+        self.assertEqual(valid['counts']['valid_attempts'], 1)
+        self.assertEqual(valid['counts']['identity_bound_attempts'], 1)
+        self.assertEqual(valid['counts']['endpoints_with_valid_attempts'], 1)
+        self.assertEqual(read_evidence(self.root, evidence)['identity_id'], 'member-a')
+        self.assertNotIn('response_body', read_evidence(self.root, evidence))
+        self.explore(identity='member-b', evidence_refs=[evidence],
+                     criteria={'validity': 'valid', 'outcome': 'supporting'})
+        mismatch = snapshot(self.bb)
+        self.assertEqual(mismatch['counts']['valid_attempts'], 1)
+        self.assertEqual(mismatch['counts']['identity_mismatch'], 1)
+        self.assertNotEqual(valid['revision'], mismatch['revision'])
+
+    def test_incomplete_or_missing_request_evidence_cannot_complete_api_experiment(self):
+        self.endpoint()
+        evidence = self.traffic(complete=False)
+        self.explore(evidence_refs=[evidence], criteria={'validity': 'valid', 'outcome': 'supporting'})
+        self.explore(evidence_refs=['traffic:99'], state='blocked', reason='没有完整基线')
+        summary = snapshot(self.bb)
+        self.assertEqual(summary['counts']['valid_attempts'], 0)
+        self.assertEqual(summary['counts']['inconclusive'], 1)
+        self.assertEqual(summary['counts']['blocked'], 1)
+        self.assertEqual(read_evidence(self.root, 'traffic:99')['state'], 'missing')
+        complete = self.traffic()
+        self.explore(evidence_refs=[evidence, complete], criteria={'validity': 'valid', 'outcome': 'supporting'})
+        self.assertEqual(snapshot(self.bb)['counts']['valid_attempts'], 0,
+                         '成功的另一请求不能掩盖当前实验中不完整的证据')
+
+    def test_explicit_two_identity_comparison_keeps_both_execution_identities(self):
+        self.endpoint()
+        first = self.traffic(identity='member-a')
+        second = self.traffic(identity='member-b')
+        self.explore(state='closed', evidence_refs=[first, second],
+                     criteria={'validity': 'valid', 'outcome': 'inconclusive'})
+        summary = snapshot(self.bb)
+        self.assertEqual(summary['counts']['identity_mismatch'], 0)
+        self.assertEqual(summary['counts']['valid_attempts'], 1)
+        self.assertEqual(summary['counts']['inconclusive'], 1)
+        self.assertEqual(summary['attempt_samples'][0]['observed_identities'], ['member-a', 'member-b'])
+
+    def test_api_revision_ignores_display_time_and_tracks_partial_script(self):
+        self.endpoint()
+        before = snapshot(self.bb)
+        with self.bb.transaction() as conn:
+            conn.execute("UPDATE bb_records SET updated_at='2099-01-01' WHERE record_id='orders'")
+        self.assertEqual(snapshot(self.bb)['revision'], before['revision'])
+        self.bb.write(BlackboardLayer.ASSET, 'script', {'asset_type': 'script', 'value': '/app.js',
+            'attrs': {'static_analysis': {'partial': True, 'unresolved_calls': 2}}}, updated_by='js-reverse')
+        after = snapshot(self.bb)
+        self.assertEqual(after['counts']['partial_scripts'], 1)
+        self.assertNotEqual(after['revision'], before['revision'])
+
+    def test_legacy_invalid_refutation_is_not_presented_as_negative_evidence(self):
+        self.bb.write(BlackboardLayer.TOPOLOGY, 'legacy-attempt', {
+            'kind': 'exploration', 'node_type': 'attempt', 'state': 'refuted', 'asset_refs': ['asset:orders'],
+            'criteria': {'validity': 'invalid'}, 'text': '失败请求不能反驳假设'}, updated_by='legacy')
+        row = next(r for r in read_coverage(self.root)['items'] if 'legacy-attempt' in r['ref'])
+        self.assertEqual(row['status'], 'pending')
 
     def test_unknown_dimensions_and_supported_are_not_verified(self) -> None:
         self.explore(evidence_refs=['missing-execution'])

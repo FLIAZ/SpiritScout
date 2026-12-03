@@ -41,6 +41,7 @@ class UsageCall(BaseModel):
     mode: str = ""
     call_id: str = ""
     runtime_version: str = ""
+    runtime_manifest_id: str = ""
     patch_optimization_enabled: bool | None = None
     sdk_attempts: int | None = Field(default=None, ge=0)
     unreported_attempts: int | None = Field(default=None, ge=0)

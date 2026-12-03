@@ -324,3 +324,57 @@ assert.equal(topLevel[1].className,"tl tl-user");
 assert.match(stageOf(topLevel[0]).querySelector(".task-stage-summary").innerHTML,/答复前/);
 assert.doesNotMatch(stageOf(topLevel[0]).querySelector(".task-stage-summary").innerHTML,/按用户答复继续/);
 console.log("user answers form stable conversation boundaries");
+
+// 主控提示与协调消息也是边界；后续研究不能跨过它们写回旧块。
+for(const type of ['ring.steer','ring.steer_feedback','master.hint','master.guidance_answered','decision.change']) {
+  api.reset();topLevel.length=0;
+  push('agent.delta',{task_id:'teacher-boundary',route_id:'r',turn:1,kind:'text',text:'提示前的观察。'});
+  push('agent.delta',{task_id:'teacher-boundary',route_id:'r',turn:1,kind:'text',text:'需要先保留的尾段。'});
+  const e=event(type,{task_id:'teacher-boundary',action:'investigation_update'},'master');
+  assert.equal(api.push(e),false);
+  const before=topLevel.find(row=>!row.hidden && kind(row)==='continuation');
+  assert.match(stageOf(before).querySelector('.task-stage-summary').innerHTML,/需要先保留的尾段/,'主控消息前先提交待渲染正文');
+  traceAppend(e,'老师的提示','tl-master');
+  push('agent.delta',{task_id:'teacher-boundary',route_id:'r',turn:1,kind:'text',text:'提示后的自主验证。'});
+  api.flush();
+  const visible=topLevel.filter(row=>!row.hidden);
+  assert.deepEqual(visible.map(kind),['continuation','master','continuation'],type);
+  assert.doesNotMatch(stageOf(visible[0]).querySelector('.task-stage-summary').innerHTML,/提示后的自主验证/);
+  assert.match(stageOf(visible[2]).querySelector('.task-stage-summary').innerHTML,/提示后的自主验证/);
+}
+
+const waitHistory=[
+  {type:'task.start',detail:{task_id:'waiting-task',title:'观察回调'}},
+  {type:'agent.turn',detail:{task_id:'waiting-task',route_id:'r',turn:1,angle:'核对回调链路'}},
+  {type:'agent.delta',detail:{task_id:'waiting-task',route_id:'r',turn:1,kind:'text',text:'先发出请求，再等待回调。'}},
+  {type:'agent.tool_call',detail:{task_id:'waiting-task',route_id:'r',turn:1,calls:[{id:'timer-call',name:'task_wait',arguments:{seconds:25}}]}},
+  {type:'agent.waiting',actor:'runtime',ts:'2026-11-23T05:41:06Z',detail:{kind:'timer'}},
+  {type:'agent.wait_ready',actor:'runtime',ts:'2026-11-23T05:41:31Z',detail:{kind:'timer'}},
+  {type:'agent.tool_result',detail:{task_id:'waiting-task',route_id:'r',id:'timer-call',ok:true,result:'已到唤醒时间'}},
+  {type:'decision.change',actor:'master',detail:{action:'investigation_update',analysis:'先区分回调来源。'}},
+  {type:'agent.turn',detail:{task_id:'waiting-task',route_id:'r',turn:2}},
+  {type:'agent.delta',detail:{task_id:'waiting-task',route_id:'r',turn:2,kind:'text',text:'继续核对响应来源。'}},
+];
+function replayWaits(flushEach) {
+  api.reset();topLevel.length=0;
+  for(const [index,item] of waitHistory.entries()) {
+    const second=index<4 ? index : 26+index;
+    const e={actor:'web-wait',seq:index+1,ts:`2026-11-23T05:41:${String(second).padStart(2,'0')}Z`,...item};
+    if(!api.push(e,index+1)) traceAppend(e,e.detail.analysis,'tl-master');
+    if(flushEach)api.flush();
+  }
+  api.flush();
+  const visible=topLevel.filter(row=>!row.hidden);
+  assert.deepEqual(visible.map(kind),['continuation','master','continuation']);
+  const first=stageOf(visible[0]), paired=first.querySelector('.task-waits').innerHTML;
+  assert.equal((paired.match(/class="task-wait-state"/g)||[]).length,1,'等待开始与恢复配成一条，不生成两个顶层事件');
+  assert.match(paired,/25 秒.*已继续/);
+  assert.equal(stageOf(visible[2]).querySelector('.task-waits').hidden,true);
+  first.querySelector('.task-step').open=true;
+  api.flush();
+  assert.equal(first.querySelector('.task-step').open,true,'状态更新保留已展开的执行明细');
+  return visible.map(row=>[kind(row),row.dataset.eventTs,kind(row)==='continuation'
+    ? stageOf(row).querySelector('.task-stage-summary').innerHTML : row.html]);
+}
+assert.deepEqual(replayWaits(true),replayWaits(false),'实时逐条与整页历史回放的内容、时间和顺序一致');
+console.log('timeline boundaries: teacher guidance, paired waits and live/history order passed');

@@ -56,6 +56,8 @@ class ChatResponse:
     cached_input_tokens: int | None = None
     cache_write_tokens: int | None = None
     first_delta_ms: float | None = None
+    call_id: str = ""
+    public_streamed: bool = False
 
 
 def output_lost(resp: ChatResponse) -> bool:
@@ -101,6 +103,11 @@ async def chat_decision(
                      and not getattr(getattr(gateway, 'config', None), 'lightweight_local', False))
     original = copy.deepcopy(messages)
     schemas = (SKILL_SCHEMAS if runtime else []) + (SCHEMAS if bb is not None else [])
+    from spiritscout.competition import catalog
+
+    catalog_schemas = catalog.schemas(bb)
+    schemas += catalog_schemas
+    catalog_names = catalog.NAMES if catalog_schemas else set()
     if memory.history_lookup is not None:
         from spiritscout.tools.history import SCHEMA as HISTORY_SCHEMA
 
@@ -156,7 +163,7 @@ async def chat_decision(
             detail = {"task_id": scope.task_id, "route_id": scope.route_id}
             if audit is not None:
                 audit.log("agent.tool_call", actor, {**detail, "calls": [
-                    {"id": call_id, "name": name if isinstance(name, str) and name in SKILL_NAMES | NAMES | TRAFFIC_NAMES else "resource_request", "arguments": arguments}]})
+                    {"id": call_id, "name": name if isinstance(name, str) and name in SKILL_NAMES | NAMES | TRAFFIC_NAMES | catalog_names else "resource_request", "arguments": arguments}]})
             local_result = None
             if local_tool_handler is not None:
                 token = current_execution_scope.set(replace(scope, agent_id=actor,
@@ -177,6 +184,9 @@ async def chat_decision(
                         current_execution_scope.reset(token)
             if local_result is not None:
                 result = local_result
+                observations.append({"name": name, **result})
+            elif isinstance(name, str) and name in catalog_names:
+                result = catalog.execute(bb, arguments, actor=actor, agent_type=memory.agent_type)
                 observations.append({"name": name, **result})
             elif isinstance(name, str) and name in NAMES:
                 token = current_execution_scope.set(replace(scope, agent_id=actor,
@@ -297,7 +307,8 @@ async def _chat_decision_once(
         memory.commit(resp.content or "", reasoning=getattr(resp, "reasoning", "") or "")
     from spiritscout.gateway.progress import publish_progress
 
-    publish_progress(audit, actor, resp.content or "")
+    publish_progress(audit, actor, resp.content or "", call_id=getattr(resp, 'call_id', ''),
+                     streamed=getattr(resp, 'public_streamed', False))
     return resp
 
 
@@ -625,6 +636,7 @@ class ModelGateway:
                 'temperature': temperature, 'max_tokens': max_tokens, 'tool_choice': tool_choice,
                 'response_format': response_format, 'prompt_caching': entry.prompt_caching})
         call = {"call_id": f"model-{uuid.uuid4().hex}", "model": entry.model, "model_key": entry.key, "provider_ref": entry.provider_ref, "runtime_version": __version__,
+                "runtime_manifest_id": getattr(self, "runtime_manifest_id", ""),
                 "pricing_snapshot": pricing_snapshot,
                 "api_format": entry.api_format, "configured_context_window": entry.context_window,
                 "requested_reasoning_effort": requested_reasoning_effort,
@@ -737,6 +749,7 @@ class ModelGateway:
              "tool_calls": [c.get("name") for c in raw.get("tool_calls", [])]},
         )
         return ChatResponse(
+            call_id=call['call_id'], public_streamed=bool(stream and stream.public_sent),
             cached_input_tokens=raw.get("cached_input_tokens"),
             cache_write_tokens=raw.get("cache_write_tokens"),
             first_delta_ms=raw.get("first_delta_ms"),
@@ -755,7 +768,7 @@ class ModelGateway:
                       call: dict[str, Any], actor: str, wall: float, status: str) -> tuple[dict[str, Any], int, float]:
         """一次逻辑调用入账一次，含已报告的重试、失败和取消用量。"""
         metrics = {key: raw.get(key) for key in ("cached_input_tokens", "cache_write_tokens", "first_delta_ms")}
-        metrics.update(runtime_version=__version__, usage_status=raw.get("usage_status", "unknown"),
+        metrics.update(runtime_version=__version__, runtime_manifest_id=getattr(self, "runtime_manifest_id", ""), usage_status=raw.get("usage_status", "unknown"),
                        call_status=status, **attempts.metrics())
         metrics.update(configured_usd(entry, raw))
         metrics.update({key: call[key] for key in (

@@ -19,12 +19,9 @@ def model_preview(result: ToolResult) -> str:
     info, text = result.parsed, result.stdout
     if not info.get('body_ref'):
         return text
-    shortened = bool(info.get('preview_truncated')) or len(text) > 3500
-    if len(text) > 3500:
-        text = text[:2600] + '\n...[展示省略，非完整源码]...\n' + text[-850:]
     header = {key: info.get(key) for key in
               ('body_ref', 'body_chars', 'download_complete', 'response_is_partial', 'text_decode_lossy')}
-    header['preview_truncated'] = shortened
+    header['preview_truncated'] = bool(info.get('preview_truncated'))
     return json.dumps(header, ensure_ascii=False, separators=(',', ':')) + '\n' + text
 
 
